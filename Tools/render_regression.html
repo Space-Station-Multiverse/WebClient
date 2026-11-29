@@ -1,0 +1,79 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebClient rendering regression checks</title>
+<canvas id="ssmv-canvas"></canvas>
+<pre id="results"></pre>
+<script src="../wwwroot/ssmv.webgl.js"></script>
+<script>
+"use strict";
+// Run with Tools/serve.py serving WebClient/, then open /Tools/render_regression.html.
+// These checks use real WebGL pixels, including state transitions between moving frames.
+const results = [];
+const canvas = document.getElementById("ssmv-canvas");
+SSMVWebGL.init("ssmv-canvas");
+const gl = canvas.getContext("webgl2");
+SSMVWebGL.createTexture(10001, 1, 1, new Uint8Array([128, 96, 64, 255]));
+SSMVWebGL.createTexture(10002, 1, 1, new Uint8Array([255, 255, 255, 0]));
+SSMVWebGL.createTexture(10003, 1, 1, new Uint8Array([255, 255, 255, 128]));
+
+function commands(...ops) {
+    const size = ops.reduce((n, [op, args]) => n + 1 + args.length * 4, 0);
+    const bytes = new Uint8Array(size);
+    const data = new DataView(bytes.buffer);
+    let offset = 0;
+    for (const [op, args] of ops) {
+        data.setUint8(offset++, op);
+        for (const arg of args) {
+            data.setFloat32(offset, arg, true);
+            offset += 4;
+        }
+    }
+    SSMVWebGL.execBinary(bytes);
+}
+
+const clear = [[1, [0, 0, 0, 1]], [2, []]];
+function quad(texture, color = [1, 1, 1, 1], shift = 0) {
+    return [5, [texture, -1 + shift, -1, 1 + shift, -1, -1 + shift, 1, 1 + shift, 1,
+        0, 0, 1, 0, 0, 1, 1, 1, ...color]];
+}
+function pixel() {
+    const p = new Uint8Array(4);
+    gl.readPixels(canvas.width >> 1, canvas.height >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+    return Array.from(p).slice(0, 3);
+}
+function check(name, actual, expected) {
+    const pass = actual.every((v, i) => Math.abs(v - expected[i]) <= 2);
+    results.push({ name, pass, actual, expected });
+}
+
+// Previously, ambient-only lightbegin left BLEND disabled. Transparent white pixels from
+// overlays/sprites then replaced the textured floor with solid white when no lights were visible.
+commands(...clear, [9, [1, 1, 1]], [11, []], quad(10001), quad(10002), [12, []]);
+check("ambient-only transparent sprite preserves floor", pixel(), [128, 96, 64]);
+
+commands(...clear, [9, [1, 1, 1]], [11, []], quad(10001), quad(10003), [12, []]);
+check("ambient-only alpha blending", pixel(), [192, 176, 160]);
+
+// Exercise lightmap setup/blur, subsequent ambient-only frames, and camera-dependent geometry.
+let whiteFrames = 0;
+for (let frame = 0; frame < 120; frame++) {
+    const light = frame % 2 === 0
+        ? [[10, [0, 0, 200, 10, 0.1, 0.1, 0.1, 6.8, 0, 0, 0, 0, 0]]]
+        : [];
+    commands(...clear, [9, [1, 1, 1]], ...light, [11, []],
+        quad(10001, [1, 1, 1, 1], Math.sin(frame) * 0.1), quad(10002), [12, []]);
+    if (pixel().every(v => v === 255)) whiteFrames++;
+}
+check("moving floor across lit/ambient-only frames", [whiteFrames], [0]);
+
+commands(...clear, [9, [0.25, 0.25, 0.25]], [11, []],
+    quad(10001, [-2, -2, -2, -2]), [12, []]);
+check("desktop unshaded modulation marker", pixel(), [128, 96, 64]);
+
+commands(...clear, [9, [0.25, 0.25, 0.25]], [11, []], quad(10001), [12, []], quad(10001));
+check("HUD draw after lit span is unlit", pixel(), [128, 96, 64]);
+check("no WebGL errors", [gl.getError()], [gl.NO_ERROR]);
+
+window.renderRegression = { pass: results.every(r => r.pass), results };
+document.getElementById("results").textContent = JSON.stringify(renderRegression, null, 2);
+</script>

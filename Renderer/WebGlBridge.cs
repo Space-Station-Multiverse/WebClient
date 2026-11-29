@@ -1,0 +1,596 @@
+using System.Buffers.Binary;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.JSInterop;
+using Robust.Shared.Maths;
+
+namespace SSMV.WebClient.Renderer;
+
+/// <summary>
+/// Bridge between the C# renderer (ClydeWebGL) and the browser WebGL2 canvas.
+///
+/// <see cref="ClydeWebGL.Render"/> appends GL commands synchronously into a per-frame command
+/// buffer; the asynchronous <see cref="FlushAsync"/> sends that batch to JS in one interop call.
+///
+/// The command batch is BINARY (not JSON): per-frame the batch can grow to tens of KB of geometry
+/// (full UI + world pass). The old JSON path built a single huge escaped string plus a boxed
+/// <c>List&lt;object[]&gt;</c>, which transiently (and unrecoverably) exhausted the wasm heap during
+/// the in-game state flood — observed as <c>System.OutOfMemoryException</c> in
+/// <c>JsonSerializer.Serialize</c> while marshalling. Binary float32 keeps the batch ~4x smaller and
+/// avoids the string allocation entirely. The opcodes below MUST stay in lockstep with
+/// <c>ssmv.webgl.js</c>'s <c>execBinary</c>.
+/// </summary>
+    internal static class WebGlBridge
+    {
+        private static IJSRuntime? _js;
+        private static readonly MemoryStream Batch = new();
+        private static long _lastBigBatchLogMs;
+
+        // Opcode table (match ssmv.webgl.js execBinary exactly).
+        private const byte OpSc = 1;        // clearColor  (4 floats)
+        private const byte OpCl = 2;        // clear       (0)
+        private const byte OpQuad = 3;      // solid quad  (8)
+        private const byte OpTex = 4;       // textured quad (13)
+        private const byte OpTq = 5;        // textured quad, arbitrary corners + uvs (21)
+        private const byte OpRq = 6;        // solid quad, arbitrary corners (12)
+        private const byte OpScissor = 7;   // scissor enable (4)
+        private const byte OpNoScissor = 8; // scissor disable (0)
+        private const byte OpAmbient = 9;   // light FBO clear colour (3 floats: r,g,b)
+        private const byte OpLight = 10;    // additive point light (13 floats: ndcX,ndcY,radiusPx,range,r,g,b,falloff,curve,castShadows,maskTexId,maskRotation,hasMask)
+        private const byte OpLightBegin = 11; // begin lit span (0): render light FBO + apply lightmap
+        private const byte OpLightEnd = 12;   // end lit span (0)
+        private const byte OpOccl = 13;       // occluder polygons (var-length: int32 nbytes + float payload)
+        private const byte OpTileUpload = 14; // cached tile layer geometry (var-length: int32 nbytes + atlasId + interleaved verts)
+        private const byte OpTileDraw = 15;   // redraw the cached tile layer (0)
+        private const byte OpFov = 16;        // FOV shadow overlay (2 floats: eye NDC x,y)
+
+        private static byte OpcodeFor(string op, int argCount)
+        {
+            return op switch
+            {
+                "sc" when argCount == 4 => OpSc,
+                "cl" when argCount == 0 => OpCl,
+                "quad" when argCount == 8 => OpQuad,
+                "tex" when argCount == 13 => OpTex,
+                "tq" when argCount == 21 => OpTq,
+                "rq" when argCount == 12 => OpRq,
+                "scissor" when argCount == 4 => OpScissor,
+                "noscissor" when argCount == 0 => OpNoScissor,
+                "ambient" when argCount == 3 => OpAmbient,
+                "light" when argCount == 13 => OpLight,
+                "lightbegin" when argCount == 0 => OpLightBegin,
+                "lightend" when argCount == 0 => OpLightEnd,
+                _ => throw new ArgumentException($"WebGlBridge: no binary opcode for '{op}' ({argCount} args)")
+            };
+        }
+
+        /// <summary>True when the browser confirmed a working light FBO (per-pixel lighting). Until
+        /// init completes this stays false, so the renderer falls back to the per-object tint.</summary>
+        public static bool LightingSupported { get; private set; }
+
+        internal static void SetLightingSupported(bool value)
+        {
+            LightingSupported = value;
+        }
+
+        /// <summary>Current browser canvas/backing resolution. The web renderer runs at the real
+        /// window resolution (not a fixed 1280x720 stretched surface), so UI/world pixels stay square
+        /// when the window is resized.</summary>
+        public static Vector2i ScreenSize { get; private set; } = new(1280, 720);
+
+        internal static void SetScreenSize(int width, int height)
+        {
+            if (width < 1 || height < 1)
+                return;
+            ScreenSize = new Vector2i(width, height);
+        }
+
+        /// <summary>Runtime access for other bridge members (e.g. WebSocketTransport).</summary>
+        internal static IJSRuntime? JsRuntime => _js;
+
+        /// <summary>Invokes a JS function synchronously when possible (never awaited; used from
+        /// synchronous engine callbacks like Clyde.TextInputStart).</summary>
+        internal static void InvokeJsVoid(string method, params object?[] args)
+        {
+            if (_js is IJSInProcessRuntime sync)
+                sync.InvokeVoid(method, args);
+            else
+                _ = _js?.InvokeVoidAsync(method, args);
+        }
+
+    /// <summary>
+    /// The canvas id this spike renders into.
+    /// </summary>
+    public const string CanvasId = "ssmv-canvas";
+
+    public static bool IsReady => _js != null;
+
+    public static void SetRuntime(IJSRuntime js)
+    {
+        _js = js;
+    }
+
+    /// <summary>Initializes the WebGL2 context + shaders in the browser. Idempotent.</summary>
+    public static async Task<bool> EnsureInitAsync()
+    {
+        if (_js == null)
+            return false;
+
+        var ok = await _js.InvokeAsync<bool>("SSMVWebGL.init", CanvasId);
+        if (ok)
+        {
+            try
+            {
+                var sz = await _js.InvokeAsync<int[]>("SSMVWebGL.getScreenSize");
+                if (sz is { Length: >= 2 })
+                    SetScreenSize(sz[0], sz[1]);
+            }
+            catch
+            {
+                // keep the default/fallback resolution
+            }
+
+            try
+            {
+                LightingSupported = await _js.InvokeAsync<bool>("SSMVWebGL.lightingSupported");
+            }
+            catch
+            {
+                LightingSupported = false;
+            }
+        }
+
+        return ok;
+    }
+
+    // Number of commands written this frame (diagnostic).
+    private static int _cmdCount;
+
+    // Per-frame render-command count that exceeded the "large batch" threshold (diagnostic).
+    private static bool _largeBatchReported;
+
+    public static void BeginFrame()
+    {
+        Batch.SetLength(0);
+        _cmdCount = 0;
+        _largeBatchReported = false;
+    }
+
+    /// <summary>
+    /// Runs a draw callback for a render target without a browser backer. Its commands must not
+    /// reach the main canvas. Keep earlier commands and support nested callbacks and exceptions.
+    /// </summary>
+    internal static void DiscardRenderCommands(Action draw)
+    {
+        var length = Batch.Length;
+        var position = Batch.Position;
+        var count = _cmdCount;
+        try
+        {
+            draw();
+        }
+        finally
+        {
+            Batch.SetLength(length);
+            Batch.Position = position;
+            _cmdCount = count;
+        }
+    }
+
+    public static void Cmd(string op, params float[] args)
+    {
+        var opcode = OpcodeFor(op, args.Length);
+        Batch.WriteByte(opcode);
+        Span<byte> tmp = stackalloc byte[4];
+        foreach (var f in args)
+        {
+            BinaryPrimitives.WriteSingleLittleEndian(tmp, f);
+            Batch.Write(tmp);
+        }
+
+        _cmdCount++;
+    }
+
+    // ---- non-allocating hot emitters ----
+    // The UI + world passes emit thousands of textured/solid quads per frame. These write the full
+    // payload in ONE span copy from a stackalloc (no `params float[]`, no per-float MemoryStream
+    // writes), which removes the dominant per-draw allocation/GC cost measured by the profiler.
+
+    /// <summary>Writes an int32 + float payload opcode with a single span blob.</summary>
+    private static void WriteOpBlob(byte opcode, ReadOnlySpan<float> args)
+    {
+        Batch.WriteByte(opcode);
+        Batch.Write(MemoryMarshal.AsBytes(args));
+        _cmdCount++;
+    }
+
+    /// <summary>textured quad, arbitrary corners: texId + 8 pos + 8 uv + 4 color (must stay in
+    /// lockstep with JS "tq"). Allocation-free.</summary>
+    internal static void CmdTq(
+        int texId,
+        float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
+        float u0, float v0, float u1, float v1, float u2, float v2, float u3, float v3,
+        float r, float g, float b, float a)
+    {
+        WebProf.Begin(WebProf.EmitSlot);
+        Span<float> f = stackalloc float[21];
+        f[0] = texId;
+        f[1] = x0; f[2] = y0;
+        f[3] = x1; f[4] = y1;
+        f[5] = x2; f[6] = y2;
+        f[7] = x3; f[8] = y3;
+        f[9] = u0; f[10] = v0;
+        f[11] = u1; f[12] = v1;
+        f[13] = u2; f[14] = v2;
+        f[15] = u3; f[16] = v3;
+        f[17] = r; f[18] = g; f[19] = b; f[20] = a;
+        WriteOpBlob(OpTq, f);
+        WebProf.End(WebProf.EmitSlot);
+    }
+
+    /// <summary>solid quad, arbitrary corners: 8 pos + 4 color (lockstep with JS "rq").
+    /// Allocation-free.</summary>
+    internal static void CmdRq(
+        float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
+        float r, float g, float b, float a)
+    {
+        WebProf.Begin(WebProf.EmitSlot);
+        Span<float> f = stackalloc float[12];
+        f[0] = x0; f[1] = y0;
+        f[2] = x1; f[3] = y1;
+        f[4] = x2; f[5] = y2;
+        f[6] = x3; f[7] = y3;
+        f[8] = r; f[9] = g; f[10] = b; f[11] = a;
+        WriteOpBlob(OpRq, f);
+        WebProf.End(WebProf.EmitSlot);
+    }
+
+    /// <summary>
+    /// Emits the per-frame occluder polygon list for the JS light-shadow pass. Payload (all float32):
+    /// [polyCount, then per polygon: vertexCount, then vertexCount * (x,y) in NDC]. Written with a
+    /// var-length frame (opcode + int32 byteCount + payload) so the chunk walker can measure it.
+    /// </summary>
+    public static void CmdOccluders(List<float> payload)
+    {
+        Batch.WriteByte(OpOccl);
+        Span<byte> lenbuf = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(lenbuf, payload.Count * 4);
+        Batch.Write(lenbuf);
+        Span<byte> tmp = stackalloc byte[4];
+        foreach (var f in payload)
+        {
+            BinaryPrimitives.WriteSingleLittleEndian(tmp, f);
+            Batch.Write(tmp);
+        }
+
+        _cmdCount++;
+    }
+
+    /// <summary>
+    /// Uploads the cached tile-layer geometry for the JS instance path. Payload:
+    /// [atlasId(float), then interleaved verts [x,y,u,v,r,g,b,a] (2 triangles per tile, NDC)]. Written
+    /// with a var-length frame (opcode + int32 byteCount + payload). Sent only when the tile cache is
+    /// rebuilt (camera moved / refresh); the geometry is then re-drawn per frame with CmdTileDraw.
+    /// </summary>
+    public static void CmdTileUpload(int atlasId, List<float> verts)
+    {
+        Batch.WriteByte(OpTileUpload);
+        Span<byte> lenbuf = stackalloc byte[4];
+        var nbytes = checked((verts.Count + 1) * 4); // +1 for the atlasId float
+        BinaryPrimitives.WriteInt32LittleEndian(lenbuf, nbytes);
+        Batch.Write(lenbuf);
+        Span<byte> tmp = stackalloc byte[4];
+        BinaryPrimitives.WriteSingleLittleEndian(tmp, atlasId);
+        Batch.Write(tmp);
+        Batch.Write(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(verts)));
+        _cmdCount++;
+    }
+
+    /// <summary>Re-draws the previously uploaded cached tile layer (one tiny command instead of
+    /// thousands of per-tile quads).</summary>
+    public static void CmdTileDraw()
+    {
+        Batch.WriteByte(OpTileDraw);
+        _cmdCount++;
+    }
+
+    /// <summary>Applies the eye's FOV shadow mask to the current framebuffer. The JS side reuses the
+    /// occluder polygons from the world span and builds stencil shadow volumes around the eye.
+    /// </summary>
+    public static void CmdFov(float eyeNdcX, float eyeNdcY)
+    {
+        Batch.WriteByte(OpFov);
+        Span<byte> tmp = stackalloc byte[4];
+        BinaryPrimitives.WriteSingleLittleEndian(tmp, eyeNdcX);
+        Batch.Write(tmp);
+        BinaryPrimitives.WriteSingleLittleEndian(tmp, eyeNdcY);
+        Batch.Write(tmp);
+        _cmdCount++;
+    }
+
+    // Flush the per-frame batch to JS in bounded chunks (2 MiB each). A pathological frame can emit
+    // tens of megabytes of commands (e.g. UI/tile mosaics); a single giant ToArray()->Uint8Array copy
+    // was the residual OOM. Chunking bounds every allocation AND every JS interop copy. Sync interop
+    // runs each chunk to completion in order, so one frame can never interleave with the next.
+    private const int FlushChunkBytes = 1 << 21;
+
+    public static Task FlushAsync()
+    {
+        // Drain game-transport outbound frames on the main thread before drawing (the Lidgren
+        // network thread only enqueues them).
+        if (_js != null)
+            WebSocketTransport.FlushPendingOutbound();
+
+        if (_js == null || Batch.Length == 0)
+            return Task.CompletedTask;
+
+        var length = (int)Batch.Length;
+        var buf = Batch.GetBuffer();
+        Batch.SetLength(0);
+
+        // Diagnostic: unusually large per-frame batches are a memory-signal worth tracking.
+        if (length > (1 << 20) && Environment.TickCount64 - _lastBigBatchLogMs > 3000)
+        {
+            _lastBigBatchLogMs = Environment.TickCount64;
+            System.Console.WriteLine($"[webgl] large frame batch: {length} bytes ({_cmdCount} cmds)");
+        }
+
+        // Common case: the whole frame fits in one chunk. Copy the USED bytes into an exact-size
+        // array (the internal MemoryStream buffer is capacity-rounded — passing it would marshal
+        // stale tail bytes to JS, which measured ~40 ms extra per frame after any buffer ever grew).
+        if (length <= FlushChunkBytes)
+        {
+            var chunk = new byte[length];
+            Buffer.BlockCopy(buf, 0, chunk, 0, length);
+            InvokeExec(chunk);
+            return Task.CompletedTask;
+        }
+
+        // Flush in chunks that never SPLIT A SINGLE COMMAND: the JS side (ssmv.webgl.js execBinary)
+        // parses the stream as (opcode byte + float32 args) with no framing, so cutting the byte
+        // stream at an arbitrary offset corrupts a command at the chunk seam — observed as
+        // "SSMVWebGL: unknown binary op N" / "op N failed: RangeError: Offset is outside the bounds
+        // of the DataView" whenever one frame's batch exceeded the chunk budget (e.g. the broken
+        // parallax emitting a huge tiled draw). Walk the batch command-by-command instead.
+        var off = 0;
+        while (off < length)
+        {
+            var start = off;
+            // Find the earliest byte offset >= off+1 that lands on a command boundary.
+            var next = off;
+            var commands = 0;
+            while (next < length && next - start < FlushChunkBytes)
+            {
+                var op = buf[next];
+                var argsBytes = CommandArgBytesAt(buf, next, op);
+                // Unknown opcode: to stay in lockstep with the JS parser, skip 1 byte (matching the
+                // JS unknown-op fallback OP_ARGS_BYTES[op] || 0) and treat it as a boundary here.
+                next += 1 + argsBytes;
+                commands++;
+            }
+
+            if (next <= start)
+                next = Math.Min(length, start + FlushChunkBytes);
+
+            var chunk = new byte[next - start];
+            Buffer.BlockCopy(buf, start, chunk, 0, chunk.Length);
+            InvokeExec(chunk);
+            off = next;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Bytes of float32 args for a command opcode (matches ssmv.webgl.js OP_ARGS_BYTES).
+    /// Unknown opcodes yield 0 so the walker stays in lockstep with the JS parser.</summary>
+    private static int CommandArgBytes(byte op)
+    {
+        return op switch
+        {
+            OpSc => 4 * 4,
+            OpCl => 0,
+            OpQuad => 8 * 4,
+            OpTex => 13 * 4,
+            OpTq => 21 * 4,
+            OpRq => 12 * 4,
+            OpScissor => 4 * 4,
+            OpNoScissor => 0,
+            OpAmbient => 3 * 4,
+            OpLight => 13 * 4,
+            OpLightBegin => 0,
+            OpLightEnd => 0,
+            OpTileDraw => 0,
+            OpFov => 2 * 4,
+            _ => 0,
+        };
+    }
+
+    /// <summary>Command arg byte count, handling the var-length occluder + tile-upload opcodes
+    /// (each carries an int32 byte-count header) by reading it from the buffer. Fixed-size ops
+    /// defer to the table.</summary>
+    private static int CommandArgBytesAt(byte[] buf, int off, byte op)
+    {
+        if (op == OpOccl || op == OpTileUpload)
+        {
+            if (off + 5 > buf.Length)
+                return 0;
+            var nbytes = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(off + 1, 4));
+            return 4 + Math.Max(0, nbytes);
+        }
+
+        return CommandArgBytes(op);
+    }
+
+    private static void InvokeExec(byte[] cmd)
+    {
+        if (_js is IJSInProcessRuntime sync)
+            sync.InvokeVoid("SSMVWebGL.execBinary", cmd);
+        else
+            _ = _js.InvokeVoidAsync("SSMVWebGL.execBinary", cmd).AsTask();
+    }
+
+    /// <summary>Passes a region of the internal batch buffer directly to JS (no copy). The JS side
+    /// clamps to [offset, offset+length). Safe because the interop call is synchronous.</summary>
+    private static void InvokeExecRange(byte[] batch, int offset, int length)
+    {
+        if (_js is IJSInProcessRuntime sync)
+            sync.InvokeVoid("SSMVWebGL.execBinary", batch, offset, length);
+        else
+            _ = _js.InvokeVoidAsync("SSMVWebGL.execBinary", batch, offset, length).AsTask();
+    }
+
+    // ---- real texture pipeline (C# -> JS) ----
+    // Uploads use SYNCHRONOUS interop (IJSInProcessRuntime): during the synchronous engine boot the
+    // main thread is blocked, so async interop tasks never complete and every byte[] buffer stays
+    // alive (OOM with real content). Sync invocation completes immediately, freeing the buffer.
+
+    /// <summary>Creates (or overwrites) a WebGL texture from raw RGBA bytes. Id must be unique.</summary>
+    public static async Task UploadTexture(int id, int width, int height, byte[] rgba)
+    {
+        if (_js == null)
+            return;
+        if (_js is IJSInProcessRuntime sync)
+            sync.InvokeVoid("SSMVWebGL.createTexture", id, width, height, rgba);
+        else
+            await _js.InvokeVoidAsync("SSMVWebGL.createTexture", id, width, height, rgba);
+    }
+
+    public static async Task UpdateTexture(int id, int x, int y, int width, int height, byte[] rgba)
+    {
+        if (_js == null)
+            return;
+        if (_js is IJSInProcessRuntime sync)
+            sync.InvokeVoid("SSMVWebGL.updateTexture", id, x, y, width, height, rgba);
+        else
+            await _js.InvokeVoidAsync("SSMVWebGL.updateTexture", id, x, y, width, height, rgba);
+    }
+
+    public static async Task DeleteTexture(int id)
+    {
+        if (_js == null)
+            return;
+        if (_js is IJSInProcessRuntime sync)
+            sync.InvokeVoid("SSMVWebGL.deleteTexture", id);
+        else
+            await _js.InvokeVoidAsync("SSMVWebGL.deleteTexture", id);
+    }
+
+    /// <summary>Registers a TTF/OTF byte stream as a browser FontFace so canvas glyph rasterization can use it.</summary>
+    public static async Task<bool> RegisterFont(string name, byte[] data)
+    {
+        if (_js == null)
+            return false;
+        if (_js is IJSInProcessRuntime sync)
+            return sync.Invoke<bool>("SSMVWebGL.registerFont", name, data);
+        return await _js.InvokeAsync<bool>("SSMVWebGL.registerFont", name, data);
+    }
+
+    /// <summary>Rasterizes a single code point at the given pixel size. No in-browser font cache; the
+    /// caller (BrowserFontManager) caches results keyed by (face, size, codepoint).
+    /// This uses SYNCHRONOUS interop so it can be called from a synchronous render path without
+    /// deadlocking the WASM main thread.</summary>
+    public static RasterGlyph? RasterizeGlyphSync(string faceName, string text, int px)
+    {
+        if (_js is not IJSInProcessRuntime sync)
+            return null;
+
+        var cp = 0;
+        foreach (var r in text.EnumerateRunes()) { cp = r.Value; break; }
+        var key = (faceName, px, cp);
+
+        // Process-wide raster cache: a glyph's pixels depend only on (face, px, codepoint), so a
+        // canvas rasterization is only ever needed once (the old per-font-instance cache + Clear()
+        // on overflow re-rasterized every glyph whenever instances/sizes churned — measured ~270 ms
+        // of canvas fillText/getImageData/base64 PER FRAME in the UI render pass).
+        if (_glyphRasterCache.TryGetValue(key, out var cached))
+            return cached;
+
+        WebProf.Begin(WebProf.GlyphSlot);
+        var packed = DecodeBase64(sync.Invoke<string>("SSMVWebGL.rasterGlyph", faceName, text, Math.Clamp(px, 1, 512)));
+        var glyph = UnpackGlyph(packed);
+        WebProf.End(WebProf.GlyphSlot);
+        if (glyph is { Rgba.Length: > 0 })
+        {
+            if (_glyphRasterCache.Count >= MaxGlyphRasterCache)
+                _glyphRasterCache.Clear();
+            _glyphRasterCache[key] = glyph.Value;
+        }
+
+        return glyph;
+    }
+
+    public static async Task<RasterGlyph?> RasterizeGlyphAsync(string faceName, string text, int px)
+    {
+        if (_js == null)
+            return null;
+
+        var packed = _js is IJSInProcessRuntime sync
+            ? DecodeBase64(sync.Invoke<string>("SSMVWebGL.rasterGlyph", faceName, text, Math.Clamp(px, 1, 512)))
+            : DecodeBase64(await _js.InvokeAsync<string>("SSMVWebGL.rasterGlyph", faceName, text, Math.Clamp(px, 1, 512)));
+        return UnpackGlyph(packed);
+    }
+
+    /// <summary>A rasterized glyph: trimmed bitmap + its positioning metrics (pen-relative bearing and
+    /// advance) so text can be laid out on a consistent baseline with proportional spacing.</summary>
+    // Process-wide glyph raster cache: face+size+codepoint -> rasterized glyph pixels (the pixels
+    // are immutable; the struct shares the byte[] so hits are cheap). Prevents re-rasterizing the
+    // same glyph every frame (mouse over UI / layout / camera roam re-queries per-font-instance
+    // caches that churn).
+    private static readonly Dictionary<(string Face, int Px, int CodePoint), RasterGlyph> _glyphRasterCache = new();
+    private const int MaxGlyphRasterCache = 4096;
+
+    internal readonly struct RasterGlyph
+    {
+        public RasterGlyph(int width, int height, int bearingX, int bearingY, int advance, byte[] rgba)
+        {
+            Width = width;
+            Height = height;
+            BearingX = bearingX;
+            BearingY = bearingY;
+            Advance = advance;
+            Rgba = rgba;
+        }
+
+        public int Width { get; }
+        public int Height { get; }
+        public int BearingX { get; }
+        public int BearingY { get; }
+        public int Advance { get; }
+        public byte[] Rgba { get; }
+    }
+
+    /// <summary>Parses the (extended) glyph payload: [w,u32][h,u32][bearingX,i32][bearingY,i32][advance,u32] then rgba.</summary>
+    internal static RasterGlyph? UnpackGlyph(byte[]? packed)
+    {
+        const int hdr = 20;
+        if (packed == null || packed.Length < hdr)
+            return null;
+
+        var w = BitConverter.ToInt32(packed, 0);
+        var h = BitConverter.ToInt32(packed, 4);
+        var bx = BitConverter.ToInt32(packed, 8);
+        var by = BitConverter.ToInt32(packed, 12);
+        var advance = BitConverter.ToInt32(packed, 16);
+        var bodyLen = checked(w * h * 4);
+        if (w <= 0 || h <= 0 || bodyLen <= 0 || packed.Length < hdr + bodyLen)
+            return null;
+
+        var rgba = new byte[bodyLen];
+        Array.Copy(packed, hdr, rgba, 0, bodyLen);
+        return new RasterGlyph(w, h, bx, by, Math.Max(1, advance), rgba);
+    }
+
+    private static byte[]? DecodeBase64(string? b64)
+    {
+        if (string.IsNullOrEmpty(b64))
+            return null;
+        try
+        {
+            return Convert.FromBase64String(b64);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}

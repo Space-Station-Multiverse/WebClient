@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Build a trimmed content pack for the SSMV web-client spike.
+
+The engine mounts this zip into its in-browser VFS via `MountOptions.ZipMounts`. It contains only
+what the client boot actually consumes (prototypes, fonts, a locale, configs, logo assets, and the
+content assemblies). The bulk content (Textures/, Audio/, Maps/) is intentionally excluded for the
+boot/render spike; a real deployment would stream the full officially-packaged content.
+
+Usage:
+    python3 Tools/make_content_pack.py <contentRoot> <destPack>
+  e.g.
+    python3 Tools/make_content_pack.py .. bin/publish/wwwroot/content/contentpack.zip
+  (contentRoot = the repo root containing Resources/ and bin/, i.e. /ssmv/ssmvContent)
+
+The resulting file is stage public for the browser page to fetch into MEMFS.
+"""
+import os
+import sys
+import zipfile
+
+CONTENT_DIRS = [
+    "Prototypes",
+    "Fonts",
+    "ConfigPresets",
+    "IgnoredPrototypes",
+    "Textures",
+    "Maps",
+    "Audio",
+    # Guidebook/document markup the client reads at runtime (e.g. /ServerInfo/Guidebook/...).
+    # Without this the guidebook's first open throws FileNotFoundException and the window never
+    # appears (the second press works only because the tree selection is then already set).
+    "ServerInfo",
+]
+TOP_FILES = [
+    "manifest.yml",
+    # NOTE: keybinds.yml was previously excluded (its KeyBindingRegistration deserialization
+    # tripped the serialization manager's data-definition discovery under the WASM-AOT build; see
+    # BrowserFontManager/FrameDriver diagnostics). Without it InputManager.Initialize loads NO
+    # keybindings, so Escape/WASD/backtick/F1 all do nothing in the browser. The web boot path now
+    # registers Robust.Client in the reflection manager before serialization init (see
+    # EngineBootProbe.EnsureEntitySystems), so the data definition is discovered and it loads.
+    "keybinds.yml",
+    "engineCommandPerms.yml",
+    "clientCommandPerms.yml",
+    "mapping_actions.yml",
+    "migration.yml",
+    "toolshedEngineCommandPerms.yml",
+]
+ASSEMBLIES = [
+    "Content.Client.dll",
+    "Content.Shared.dll",
+    "Content.Shared.Database.dll",
+    # Shared dependency re-supplied in the content ALC on WASM (see ModLoader.PreferContentPackDependencies).
+    "Pidgin.dll",
+]
+
+# Full real content pack is large; runtime fetches it over HTTPS. The packaging below is the
+# officially-packaged layout so the full game works. If network/space is a concern, this can be
+# trimmed, but textures/maps are required for visible gameplay.
+
+# Engine resources the client expects in the VFS (mounted on desktop, missing on WASM).
+# Mount the whole engine Resources (projected to the VFS root): Shaders/, Textures/ (noSprite.png,
+# noTile.png...), EngineFonts/, Interface/...  Existing content entries win on name collisions.
+ENGINE_RESOURCE_DIRS = [
+    ("/ssmv/ssmvContent/RobustToolbox/Resources", ""),
+]
+LOCALE = "Locale/en-US"
+
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        print(__doc__)
+        return 2
+
+    root = os.path.abspath(sys.argv[1])
+    dest = sys.argv[2]
+    res = os.path.join(root, "Resources")
+    if not os.path.isdir(res):
+        print(f"ERROR: no Resources dir at {res}")
+        return 1
+
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+
+    count = 0
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for f in TOP_FILES:
+            p = os.path.join(res, f)
+            if os.path.isfile(p):
+                zf.write(p, f)
+                count += 1
+
+        for d in CONTENT_DIRS:
+            base = os.path.join(res, d)
+            if not os.path.isdir(base):
+                print(f"WARN: missing dir {d}")
+                continue
+            for dirpath, _dirnames, filenames in os.walk(base):
+                for fn in filenames:
+                    full = os.path.join(dirpath, fn)
+                    arc = os.path.relpath(full, res).replace(os.sep, "/")
+                    zf.write(full, arc)
+                    count += 1
+
+        # Locale (subset)
+        loc = os.path.join(res, LOCALE)
+        if os.path.isdir(loc):
+            for dirpath, _dirnames, filenames in os.walk(loc):
+                for fn in filenames:
+                    full = os.path.join(dirpath, fn)
+                    arc = os.path.relpath(full, res).replace(os.sep, "/")
+                    zf.write(full, arc)
+                    count += 1
+
+        # Content assemblies -> /Assemblies/
+        for a in ASSEMBLIES:
+            p = os.path.join(root, "bin", "Content.Client", a)
+            if not os.path.isfile(p):
+                print(f"WARN: missing assembly {a} at {p}")
+                continue
+            zf.write(p, f"Assemblies/{a}")
+            count += 1
+
+    # Engine resources -> VFS root (path in pack must be anchored to the mount prefix "/")
+    with zipfile.ZipFile(dest, "r") as z:
+        existing = set(z.namelist())
+    with zipfile.ZipFile(dest, "a") as zf:
+        for src, dst in ENGINE_RESOURCE_DIRS:
+            if not os.path.isdir(src):
+                print(f"WARN: missing engine resource dir {src}")
+                continue
+            for dirpath, _dirnames, filenames in os.walk(src):
+                for fn in filenames:
+                    full = os.path.join(dirpath, fn)
+                    arc = (dst.lstrip("/") + "/" + os.path.relpath(full, src)).replace(os.sep, "/")
+                    if arc in existing:
+                        continue
+                    zf.write(full, arc)
+                    count += 1
+
+    size = os.path.getsize(dest)
+    print(f"Wrote {dest}: {count} entries, {size / 1e6:.1f} MB")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

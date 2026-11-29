@@ -1,0 +1,101 @@
+<Project Sdk="Microsoft.NET.Sdk.BlazorWebAssembly">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <OverrideHtmlAssetPlaceholders>true</OverrideHtmlAssetPlaceholders>
+    <!--
+      This spike intentionally opts out of the repo-wide central package management
+      (Directory.Packages.props) so we do not have to modify that shared file
+      (merge-conflict avoidance with upstream SS14). Versions are pinned below.
+    -->
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+
+    <!--
+      Engine assemblies are consumed from the engine's own flat build output
+      (RobustToolbox/bin/Client), never via ProjectReference.
+
+      Why: RobustToolbox projects build with AppendTargetFrameworkToOutputPath=false +
+      CopyLocalLockFileAssemblies=true, so every engine project dumps its FULL dependency
+      set into its own flat bin dir. ProjectReferencing more than one of them makes the
+      WASM publish collect the same dependency (e.g. YamlDotNet) from several dirs at once,
+      which crashes boot.json generation with "An item with the same key has already been
+      added". bin/Client already contains the complete closure for the client, so referencing
+      that single directory avoids duplicates entirely.
+
+      Prerequisite: the engine must have been built for the client (bin/Client/ exists),
+      e.g. by building Robust.Client once. That is what populates the closure.
+    -->
+    <!--
+      AOT-compiled (per-assembly) so generic methods (e.g. Pidgin combinators, engine IoC injectors)
+      are bound at compile time: the mono-wasm INTERPRETER cannot bind certain generic instance
+      methods (MissingMethodException), which blocks executing content code. AOT avoids that whole
+      class of failures (and provides the performance the game needs). Trimming is off so
+      dynamically-referenced content code and methods are never stripped.
+    -->
+    <WasmEnableAOT>true</WasmEnableAOT>
+    <WasmStripILAfterAOT>false</WasmStripILAfterAOT>
+    <!--
+      The engine's runtime path uses blocking threading primitives (Monitor.Wait etc.), which
+      single-threaded browser WASM cannot wait on (PlatformNotSupportedException). Enabling
+      wasm threads (SharedArrayBuffer) implements those properly and is required for game
+      networking/audio threads later. Serving requires COOP/COEP headers (see Tools/serve.py).
+    -->
+    <WasmEnableThreads>true</WasmEnableThreads>
+    <!-- Keep native zstd's ZSTD_* functions linked and exported so the engine's SharpZstd.Interop
+         P/Invoke resolves on WASM. -->
+    <EmccExtraLDFlags>$(EmccExtraLDFlags) -Wl,--export=ZSTD_compress -Wl,--export=ZSTD_compress2 -Wl,--export=ZSTD_compressBound -Wl,--export=ZSTD_compressStream2 -Wl,--export=ZSTD_compressStream2_simpleArgs -Wl,--export=ZSTD_createCCtx -Wl,--export=ZSTD_freeCCtx -Wl,--export=ZSTD_createCStream -Wl,--export=ZSTD_freeCStream -Wl,--export=ZSTD_CStreamOutSize -Wl,--export=ZSTD_CStreamInSize -Wl,--export=ZSTD_decompress -Wl,--export=ZSTD_decompressStream -Wl,--export=ZSTD_decompressStream_simpleArgs -Wl,--export=ZSTD_createDCtx -Wl,--export=ZSTD_freeDCtx -Wl,--export=ZSTD_createDStream -Wl,--export=ZSTD_freeDStream -Wl,--export=ZSTD_DStreamInSize -Wl,--export=ZSTD_DStreamOutSize -Wl,--export=ZSTD_isError -Wl,--export=ZSTD_getErrorName -Wl,--export=ZSTD_getErrorCode -Wl,--export=ZSTD_versionNumber -Wl,--export=ZSTD_versionString -Wl,--export=ZSTD_CCtx_setParameter -Wl,--export=ZSTD_CCtx_setPledgedSrcSize -Wl,--export=ZSTD_compressBegin -Wl,--export=ZSTD_compressEnd -Wl,--export=ZSTD_compressContinue -Wl,--export=ZSTD_flushStream -Wl,--export=ZSTD_endStream -Wl,--export=ZSTD_initCStream -Wl,--export=ZSTD_resetCStream -Wl,--export=ZSTD_initDStream -Wl,--export=ZSTD_resetDStream -Wl,--export=ZSTD_sizeof_CCtx -Wl,--export=ZSTD_sizeof_DCtx -Wl,--export=ZSTD_findDecompressedSize -Wl,--export=ZSTD_CCtx_reset -Wl,--export=ZSTD_DCtx_reset -Wl,--export=ZSTD_CCtxParams_init -Wl,--export=ZSTD_CCtxParams_setParameter -Wl,--export=ZSTD_createCCtxParams -Wl,--export=ZSTD_freeCCtxParams -Wl,--export=ZSTD_CCtx_getParameter -Wl,--export=ZSTD_DCtx_setParameter</EmccExtraLDFlags>
+    <!--
+      TWO workers: one for the (bounded) thread pool, one for the dedicated Lidgren network thread
+      that the real NetManager starts (peer.Start() -> new Thread(NetworkLoop)). With a single wasm
+      worker that thread never runs, so the game connect never sends a datagram. The mono-wasm
+      TimerQueue Lock race is intermittent; at 2 workers it is rare and the boot has passed it
+      repeatedly in tests. If it recurs, revisit the trade-off.
+    -->
+    <WasmMaxThreads>2</WasmMaxThreads>
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly" Version="10.0.12" />
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.DevServer" Version="10.0.12" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!--
+    Engine assembly closure from the engine's flat client output. A Target is used so the
+    reference list stays in sync automatically if the engine's dependency set changes.
+  -->
+  <ItemGroup>
+    <Reference Include="..\RobustToolbox\bin\Client\*.dll" />
+  </ItemGroup>
+
+  <!--
+    Content assemblies are ALSO statically bundled (web build only). This makes mono-wasm resolve
+    them and their references natively, bypassing the mod loader's dynamic assembly loading (which
+    mono-wasm cannot resolve). The mod loader then reuses these preloaded assemblies as modules
+    (ModLoader.PreloadedModules) instead of loading copies from the pack.
+  -->
+  <!--
+    Native zstd for WASM: the engine P/Invokes native zstd (SharpZstd.Interop), which is absent on
+    browser-WASM. We compile zstd to wasm (emcc, exports reserved) and link it into the module so
+    the DllImport resolves. This unblocks the string-table + game-state (MsgState) decompression.
+  -->
+  <ItemGroup>
+    <NativeFileReference Include="nativelib/zstd.o" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="Content.Client">
+      <HintPath>..\bin\Content.Client\Content.Client.dll</HintPath>
+    </Reference>
+    <Reference Include="Content.Shared">
+      <HintPath>..\bin\Content.Client\Content.Shared.dll</HintPath>
+    </Reference>
+    <Reference Include="Content.Shared.Database">
+      <HintPath>..\bin\Content.Client\Content.Shared.Database.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

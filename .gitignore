@@ -1,0 +1,6 @@
+bin/
+obj/
+publish/
+node_modules/
+*.user
+/Tools/https/

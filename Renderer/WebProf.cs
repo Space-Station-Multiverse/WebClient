@@ -1,0 +1,147 @@
+using System.Diagnostics;
+using System.Text;
+
+namespace SSMV.WebClient.Renderer;
+
+/// <summary>
+/// Lightweight, allocation-free-per-frame wall-clock profiler for the web render loop. Sections are
+/// NESTED (not summed): render includes world; world includes lightemit; flush includes the JS
+/// execBinary time. Each reported number is the absolute ms spent in that section per frame average,
+/// so they cannot be added together. Logs every N frames to the browser console (captured by the CDP
+/// harness) and is a pure no-op (skipping GetTimestamp entirely) when disabled, so it never skews
+/// results.
+/// </summary>
+internal static class WebProf
+{
+    public const bool Enabled = true;
+
+    public const int OnFrameSlot = 0;
+    public const int EngineSlot = 1;
+    public const int RenderSlot = 2;
+    public const int FlushSlot = 3;
+    public const int WorldSlot = 4;
+    public const int LightEmitSlot = 5;
+    public const int UiSlot = 6;
+    public const int EmitSlot = 7;
+    public const int GlyphSlot = 8;
+    public const int GridsSlot = 9;
+    public const int EntitiesSlot = 10;
+    public const int OverlaysSlot = 11;
+
+    private const int LogEvery = 120;
+
+    private static readonly long[] Acc = new long[13];
+    private static readonly long[] Cur = new long[13];
+    private static int _frames;
+
+    // Per-window counters for the world pass (reset with the timing window).
+    private static int _tilesDrawn;
+    private static int _spritesDrawn;
+    private static int _overlayDraws;
+
+    public static void CountTiles() => _tilesDrawn++;
+    public static void CountSprites() => _spritesDrawn++;
+    public static void CountOverlays() => _overlayDraws++;
+
+    private static readonly (int Slot, string Name)[] Names =
+    {
+        (OnFrameSlot, "onframe"),
+        (EngineSlot, "engine"),
+        (RenderSlot, "render"),
+        (FlushSlot, "flush"),
+        (WorldSlot, "world"),
+        (LightEmitSlot, "lightemit"),
+        (UiSlot, "ui"),
+        (EmitSlot, "emit"),
+        (GlyphSlot, "glyph"),
+        (GridsSlot, "grids"),
+        (EntitiesSlot, "entities"),
+        (OverlaysSlot, "overlays"),
+    };
+
+    private static bool _frequencyPrinted;
+
+    public static void LogFrequencyOnce()
+    {
+        if (Enabled && !_frequencyPrinted)
+        {
+            _frequencyPrinted = true;
+            try
+            {
+                System.Console.WriteLine($"[prof] Stopwatch.Frequency={Stopwatch.Frequency} IsHighResolution={Stopwatch.IsHighResolution}");
+            }
+            catch (Exception e)
+            {
+                System.Console.WriteLine($"[prof] Stopwatch info error: {e.GetType().Name}");
+            }
+        }
+    }
+
+    public static void Begin(int slot)
+    {
+        if (Enabled)
+            Cur[slot] = Stopwatch.GetTimestamp();
+    }
+
+    public static void End(int slot)
+    {
+        if (!Enabled)
+            return;
+        try
+        {
+            Acc[slot] += Stopwatch.GetTimestamp() - Cur[slot];
+        }
+        catch
+        {
+            // Never let profiling break rendering.
+        }
+    }
+
+    public static void Frame(int slot, bool begin)
+    {
+        if (Enabled)
+        {
+            if (begin) Begin(slot);
+            else End(slot);
+        }
+    }
+
+    public static void LogIfDue()
+    {
+        if (!Enabled)
+            return;
+        LogFrequencyOnce();
+        if (++_frames < LogEvery)
+            return;
+
+        double freq = Stopwatch.Frequency;
+        if (freq <= 0)
+            freq = 1;
+        var sb = new StringBuilder(256);
+        sb.Append("[prof] frames=").Append(_frames);
+        foreach (var (slot, name) in Names)
+        {
+            if (Acc[slot] <= 0)
+                continue;
+            var avgMs = Acc[slot] / freq * 1000.0 / _frames;
+            sb.Append(' ').Append(name).Append('=').Append(avgMs.ToString("F2")).Append("ms");
+        }
+        sb.Append(" tiles=").Append(_tilesDrawn)
+          .Append(" sprites=").Append(_spritesDrawn)
+          .Append(" overlays=").Append(_overlayDraws);
+        sb.Append(" (nested: render>world>lightemit; flush>js-exec; do NOT sum)");
+        try
+        {
+            System.Console.WriteLine(sb.ToString());
+        }
+        catch
+        {
+        }
+
+        Array.Clear(Acc);
+        _frames = 0;
+        _tilesDrawn = 0;
+        _spritesDrawn = 0;
+        _overlayDraws = 0;
+    }
+}

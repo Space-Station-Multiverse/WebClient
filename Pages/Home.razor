@@ -1,0 +1,472 @@
+﻿@page "/"
+@using SSMV.WebClient.Probe
+@using SSMV.WebClient.Renderer
+@inject IJSRuntime JS
+@inject NavigationManager Nav
+@using Robust.Shared.IoC
+
+<PageTitle>SSMV Web Client — Spike</PageTitle>
+
+<!--
+  Minimal overlay so the WebGL canvas (fullscreen, in index.html) stays visible.
+  All UI is fixed-position so it floats above the layout without obscuring the render.
+  Use ?bare=1 to hide the diagnostics panel entirely (clean render-only view).
+-->
+@{ var bare = Nav.Uri.Contains("bare=1"); }
+
+<div id="render-status"
+     style="position: fixed; top: 6px; left: 50%; transform: translateX(-50%);
+            z-index: 20; background: rgba(0,0,0,0.65); color: #9fdcff; font: 12px monospace;
+            padding: 3px 10px; border-radius: 4px; white-space: nowrap;">
+    render status: starting…
+</div>
+
+@if (!bare && _showDiagnostics)
+{
+<div style="position: fixed; bottom: 6px; right: 6px; z-index: 20; width: 300px; max-height: 52vh;
+            overflow: auto; background: rgba(8,12,24,0.82); color: #cfe0ff; font: 11px/1.35 ui-monospace,monospace;
+            border: 1px solid rgba(120,160,255,0.35); border-radius: 6px; padding: 6px 8px;">
+    <div style="color:#8fd; margin-bottom:4px;"><b>SSMV Web Client — engine boot (browser)</b></div>
+    @foreach (var item in _bootResults)
+    {
+        <div style="white-space: pre-wrap;">@item.Stage: @item.Result</div>
+    }
+    <hr style="border-color:#234" />
+    @foreach (var item in _results)
+    {
+        <div style="white-space: pre-wrap;">@item.Name: @item.Result</div>
+    }
+</div>
+}
+
+@code {
+    private readonly List<(string Name, string Result)> _results = new();
+    private readonly List<(string Stage, string Result)> _bootResults = new();
+
+    // The old always-visible "engine boot" panel was development diagnostics. Only show it when
+    // something actually failed (or when explicitly asked for with ?diagnostics=1).
+    private bool _showDiagnostics;
+
+    protected override void OnInitialized()
+    {
+        foreach (var item in EngineProbe.RunAll())
+        {
+            _results.Add(item);
+        }
+
+        _showDiagnostics = Nav.Uri.Contains("diagnostics=1") || HasErrors();
+    }
+
+    private bool HasErrors()
+    {
+        static bool IsError(string text) =>
+            text.Contains("FAIL", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("ERROR", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("EXCEPTION", StringComparison.OrdinalIgnoreCase);
+
+        foreach (var item in _results)
+            if (IsError(item.Result))
+                return true;
+        foreach (var item in _bootResults)
+            if (IsError(item.Result))
+                return true;
+        return false;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+            return;
+
+        async Task SetStatus(string text)
+            => await JS.InvokeVoidAsync("SSMVWebGL.setRenderStatus", text);
+
+        try
+        {
+            // Content boot is an opt-in experiment (?contentboot=1): it mounts a real content pack and
+            // reaches content EntryPoint.Init(), but the mono-wasm interpreter cannot resolve references
+            // from dynamically-loaded content assemblies (platform limitation — see ENGINE_TOUCHES.md),
+            // and parsing the full prototype set blocks the single interpreter thread for a long time.
+            // The default path boots the engine headless (fast) so the WebGL renderer can be verified.
+            // Default = full content boot (the playable path: the real content pack is mounted and
+            // the engine reaches the MainMenu / can join). Use ?headlessboot=1 for the no-content
+            // diagnostic boot, or ?noboot=1 for render-only (no engine boot). ?contentboot=1 is
+            // accepted explicitly for compat with the docs.
+            var contentBoot = Nav.Uri.Contains("contentboot=1") || !Nav.Uri.Contains("headlessboot=1");
+            var noBoot = Nav.Uri.Contains("noboot=1");
+            var renderTest = Nav.Uri.Contains("rendertest=1");
+            var netTest = Nav.Uri.Contains("nettest=1");
+            // Web playability: skip the huge one-shot RSI/texture preload for the paths that need to
+            // reach gameplay quickly (autoconnect) or render a synthetic world (worldtest). Sprites
+            // then load on demand. Set BEFORE boot so the StartupContinue preload is actually skipped.
+            var skipPreload = Nav.Uri.Contains("autoconnect=1") || Nav.Uri.Contains("worldtest=1");
+
+            // Renderer must be usable before textures can be created; init it first for rendertest.
+            WebGlBridge.SetRuntime(JS);
+
+            // Fast net-only test: minimal IoC boot + the REAL client NetManager initialized, with
+            // the socket shimmed to the WebSocket relay, then ClientConnect. No content preload, so
+            // it cycles in ~2 minutes instead of 5+.
+            if (netTest)
+            {
+                foreach (var item in EngineBootProbe.RunMinimal())
+                {
+                    _bootResults.Add(item);
+                }
+
+                var (wsUrl, host, port) = ResolveWsTarget();
+                try
+                {
+                    // Full GameController startup normally registers the engine CVarDefs; the fast
+                    // path skips it, so register the required ones (net cvars, etc.) explicitly.
+                    var cfg = IoCManager.Resolve<Robust.Shared.Configuration.IConfigurationManager>();
+                    var loadMethod = cfg.GetType().GetMethod("LoadCVarsFromAssembly");
+                    loadMethod?.Invoke(cfg, new object[] { typeof(Robust.Shared.CVars).Assembly });
+                    loadMethod?.Invoke(cfg, new object[] { typeof(Robust.Client.GameController).Assembly });
+                    var testCvar = Robust.Shared.CVars.NetLidgrenAppIdentifier.Name;
+                    System.Console.WriteLine($"[nettest] CVars registered; NetLidgrenAppIdentifier={cfg.IsCVarRegistered(testCvar)}");
+                    EngineBootProbe.EnsureSafeParallelism();
+                }
+                catch (Exception e)
+                {
+                    System.Console.WriteLine($"[nettest] cvar register failed {e.GetType().Name}: {e.Message}");
+                }
+
+                try
+                {
+                    var nm = IoCManager.Resolve<Robust.Shared.Network.IClientNetManager>();
+                    nm.GetType().GetMethod("Initialize",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
+                        System.Reflection.BindingFlags.NonPublic)?.Invoke(nm, new object[] { false });
+                    System.Console.WriteLine("[nettest] NetManager initialized");
+                }
+                catch (Exception e)
+                {
+                    System.Console.WriteLine($"[nettest] initialize failed {e.GetType().Name}: {e.Message}");
+                }
+
+                var wok = EngineBootProbe.InstallWebTransport(wsUrl, host, port);
+                await SetStatus(wok ? $"nettest transport installed ({wsUrl})" : "FAILED to install transport");
+
+                try
+                {
+                    var nm2 = IoCManager.Resolve<Robust.Shared.Network.IClientNetManager>();
+                    nm2.ClientConnect(host, port, "webuser");
+                    System.Console.WriteLine($"[nettest] ClientConnect called ({host}:{port})");
+
+                    // Pump the network so the handshake/login actually advances on the fast path.
+                    _ = Task.Run(async () =>
+                    {
+                        for (var i = 0; i < 360; i++)
+                        {
+                            try
+                            {
+                                nm2.ProcessPackets();
+                            }
+                            catch (Exception e)
+                            {
+                                System.Console.WriteLine($"[nettest] ProcessPackets error {e.GetType().Name}: {e.Message}");
+                                break;
+                            }
+                            await Task.Delay(400);
+                        }
+                    });
+                }
+                catch (Exception e)
+                {
+                    System.Console.WriteLine($"[nettest] connect call failed {e.GetType().Name}: {e.Message}");
+                }
+
+                // Run the frame loop so pending outbound datagrams are drained to the browser WS.
+                await JS.InvokeVoidAsync("SSMVWebGL.startLoop");
+                await SetStatus("nettest running: loop + connect");
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(20000);
+                    System.Console.WriteLine($"[nettest] after 20s isConnected={WebSocketTransport.IsConnected}");
+                });
+                return;
+            }
+
+            if (renderTest)
+            {
+                await SetStatus("initializing WebGL2 canvas...");
+                var rok = await WebGlBridge.EnsureInitAsync();
+                await SetStatus(rok ? "WebGL2 canvas initialized" : "FAILED to init WebGL2");
+
+                foreach (var item in EngineBootProbe.RunMinimal())
+                {
+                    _bootResults.Add(item);
+                }
+
+                StateHasChanged();
+                EngineBootProbe.EnsureSafeParallelism();
+                var crt = IoCManager.Resolve<Robust.Client.Graphics.IClyde>();
+                if (crt is Robust.Client.Graphics.Clyde.ClydeWebGL wclyde)
+                {
+                    wclyde.InstallRenderTestScene();
+                    await SetStatus("running: render test scene (textures + glyphs)");
+                }
+
+                await JS.InvokeVoidAsync("SSMVWebGL.startLoop");
+
+                // Live transport proof: connect the browser to the dev server's game WebSocket
+                // channel and log whatever comes back (a real NetManager-serialized NetMessage).
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        WebSocketTransport.MessageReceived += bytes =>
+                            System.Console.WriteLine($"[ws-recv] {bytes.Length} bytes: {Convert.ToHexString(bytes)}");
+                        WebSocketTransport.Connected += () => System.Console.WriteLine("[ws] CONNECTED");
+                        var ok = await WebSocketTransport.ConnectAsync(ResolveWsTarget().WsUrl);
+                        System.Console.WriteLine($"[ws] ConnectAsync returned {ok}");
+                    }
+                    catch (Exception e)
+                    {
+                        System.Console.WriteLine($"[ws] error {e.GetType().Name}: {e.Message}");
+                    }
+                });
+                return;
+            }
+
+            if (!noBoot && contentBoot)
+            {
+                // 0. Initialize the WebGL2 canvas BEFORE the long content preload. SwiftShader (and
+                //    any real browser) needs the wasm main thread free to create the GL context; if
+                //    we wait until after preload the main thread is saturated and context creation
+                //    stalls for minutes. Textures created during boot queue in JS until gl exists.
+                await SetStatus("initializing WebGL2 canvas...");
+                var cok = await WebGlBridge.EnsureInitAsync();
+                await SetStatus(cok ? "WebGL2 canvas initialized" : "FAILED to init WebGL2");
+
+                // 1. Fetch the content pack and place it on the browser virtual filesystem so
+                //    the engine can mount it as a content pack (MountOptions.ZipMounts).
+                await SetStatus("fetching content pack...");
+
+                var packBytes = await JS.InvokeAsync<byte[]>("SSMVWebGL.fetchBytes", "/content/contentpack.zip");
+                System.IO.File.WriteAllBytes("/content.zip", packBytes);
+                await SetStatus($"content pack loaded ({packBytes.Length / 1024} KB) -> /content.zip");
+
+                // 2. Boot the engine as "content start" with the content pack mounted.
+                //    Sandboxing (IL verification via ILVerify) is disabled: its assembly resolver needs
+                //    on-disk reference assemblies that don't exist on WASM. Content is trusted here.
+                var options = new Robust.Client.GameControllerOptions
+                {
+                    Sandboxing = false,
+                    LoadConfigAndUserData = false,
+                    MountOptions = new Robust.Shared.MountOptions(new List<string> { "/content.zip" }, new())
+                };
+                foreach (var item in EngineBootProbe.RunBoot(options, skipPreload))
+                {
+                    _bootResults.Add(item);
+                }
+            }
+            else if (!noBoot)
+            {
+                foreach (var item in EngineBootProbe.RunBoot(skipPreload: skipPreload))
+                {
+                    _bootResults.Add(item);
+                }
+            }
+            EngineBootProbe.EnsureSafeParallelism();
+            _showDiagnostics = _showDiagnostics || HasErrors();
+            StateHasChanged();
+
+            var ok = WebGlBridge.JsRuntime != null;
+            if (ok)
+            {
+                await JS.InvokeVoidAsync("SSMVWebGL.startLoop");
+                await SetStatus("running: requestAnimationFrame driving IClyde.Render");
+            }
+
+            // Diagnostic that renders a synthetic browser-side world (grid tiles + a sprite entity)
+            // through the real world pass, so the grid/entity pipeline can be verified without a
+            // networked game. ?worldtest=1 (after a full content boot so tile defs exist).
+            if (Nav.Uri.Contains("worldtest=1") && !renderTest)
+            {
+                try
+                {
+                    await SetStatus("installing world test scene (grid + tiles + sprite)...");
+                    InstallWorldTestScene();
+                    await SetStatus("running: world render test (tiles + sprite)");
+                    System.Console.WriteLine("[worldtest] installed synthetic world scene");
+                }
+                catch (Exception e)
+                {
+                    System.Console.WriteLine($"[worldtest] FAILED {e}");
+                    await SetStatus($"worldtest error {e.GetType().Name}: {e.Message}");
+                }
+                return;
+            }
+
+            // Optional: attempt to connect this browser to the game server through the WebSocket
+            // relay. ?autoconnect=1 runs the real NetManager/Lidgren in-browser with its socket
+            // shimmed to the server's /api/game WebSocket (dev defaults; override with ?ws=/&host=/&port=).
+            // The game WS relay is served on the game server's status host (TCP = net.port, 1212);
+            // UDP 1212 is the game socket itself.
+            if (Nav.Uri.Contains("autoconnect=1") && !renderTest)
+            {
+                var (wsUrl, host, port) = ResolveWsTarget();
+
+                var installed = EngineBootProbe.InstallWebTransport(wsUrl, host, port);
+                await SetStatus(installed ? $"connected transport ({wsUrl})" : "FAILED to install transport");
+
+                // Give the client/net init ample time after boot, then ONE clean connect attempt (the
+                // aggressive retry loop churned the relay and caused lidgren "Connection timed out").
+                // NOTE: the startup RSI/texture preload is already skipped because autoconnect=1 set
+                // skipPreload before boot (Probe.EngineBootProbe.RunBoot); sprites load on demand.
+                await Task.Delay(15000);
+                System.Console.WriteLine("[ws] single connect attempt");
+                try
+                {
+                    if (IoCManager.Resolve<Robust.Client.Graphics.IClyde>()
+                        is Robust.Client.Graphics.Clyde.ClydeWebGL cc)
+                        cc.FastBootUntilInGame = true;
+
+                    var bc = IoCManager.Resolve<Robust.Client.IBaseClient>();
+                    bc.ConnectToServer(host, (ushort)port);
+                    await SetStatus($"connecting to {host}:{port} over WebSocket...");
+                    // Network pumping is done on the MAIN thread each rAF frame (FrameDriver), so the
+                    // handshake advances without racing the game loop's own ProcessPackets.
+                }
+                catch (Exception e)
+                {
+                    System.Console.WriteLine($"[ws] connect call failed {e.GetType().Name}: {e.Message}");
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            _bootResults.Add(("boot", $"ERROR {e.GetType().Name}: {e.Message}"));
+            _showDiagnostics = true;
+            StateHasChanged();
+            await SetStatus($"ERROR {e.GetType().Name}: {e.Message}");
+        }
+    }
+
+    private string? GetQueryParam(string name)
+    {
+        var uri = Nav.Uri;
+        var idx = uri.IndexOf('?');
+        if (idx < 0)
+            return null;
+        foreach (var pair in uri[(idx + 1)..].Split('&'))
+        {
+            var kv = pair.Split('=', 2);
+            if (kv.Length == 2 && kv[0] == name)
+                return System.Net.WebUtility.UrlDecode(kv[1]);
+        }
+
+        return null;
+    }
+
+    // The default game-server WebSocket target follows whatever host the page itself was loaded from
+    // (works for local 127.0.0.1 tests AND for LAN IPs/FQDNs), keeping the game-server port 1212 and
+    // the plain "ws" scheme (the SS14 game WS relay on 1212 is plain ws; localhost/https is exempt
+    // from mixed-content blocking). Explicit ?ws=/&host=/&port= win if you need a different scheme
+    // (e.g. ?ws=wss://host:1212/api/game when the relay is TLS-terminated).
+    private (string WsUrl, string Host, int Port) ResolveWsTarget()
+    {
+        var host = GetQueryParam("host") ?? PageHost();
+        var port = GetQueryParam("port") is { } pp && int.TryParse(pp, out var p) ? p : 1212;
+        var explicitWs = GetQueryParam("ws");
+        var wsUrl = explicitWs ?? $"ws://{BracketIfIpv6(host)}:{port}/api/game";
+        return (wsUrl, host, port);
+    }
+
+    private string PageHost()
+    {
+        try
+        {
+            return new Uri(Nav.Uri).Host;
+        }
+        catch
+        {
+            return "127.0.0.1";
+        }
+    }
+
+    private static string BracketIfIpv6(string host) =>
+        host.Contains(':') && !host.StartsWith('[') ? "[" + host + "]" : host;
+
+    /// <summary>Builds a tiny map/grid with floor tiles + a visible sprite entity and installs an
+    /// eye/viewport on <see cref="ClydeWebGL"/> so the world-render pass draws it (?worldtest=1).</summary>
+    private static void InstallWorldTestScene()
+    {
+        void Step(string what)
+            => System.Console.WriteLine($"[worldtest] step: {what}");
+
+        try
+        {
+            var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+            Step($"entMan resolved: {entMan != null} type={entMan?.GetType().Name}");
+            var mapSysOrNull = entMan.SystemOrNull<Robust.Shared.GameObjects.SharedMapSystem>();
+            Step($"mapSysOrNull: {(mapSysOrNull != null ? "OK" : "NULL")}");
+            var mapSys = entMan.System<Robust.Shared.GameObjects.SharedMapSystem>();
+            Step("mapSys resolved");
+
+            var mapUid = mapSys.CreateMap(out var mapId);
+            Step($"map created mapId={mapId} mapUid={mapUid}");
+
+            var gridEnt = mapSys.CreateGridEntity(mapId);
+            var gridUid = gridEnt.Owner;
+            var grid = gridEnt.Comp;
+            Step($"grid created gridUid={gridUid} chunkSize={grid.ChunkSize}");
+
+            var tileDefs = IoCManager.Resolve<Robust.Shared.Map.ITileDefinitionManager>();
+            var floor = tileDefs["FloorSteel"];
+            var mono = tileDefs.TryGetDefinition("FloorSteelMono", out var monoDef) ? monoDef : floor;
+            Step($"tile defs: floor={floor.TileId} ({floor.ID})");
+
+            for (var x = -6; x < 9; x++)
+            {
+                for (var y = -6; y < 7; y++)
+                {
+                    var isCenter = x >= -1 && x <= 2 && y >= -1 && y <= 2;
+                    var t = isCenter ? mono.TileId : floor.TileId;
+                    mapSys.SetTile(gridUid, grid, new Robust.Shared.Maths.Vector2i(x, y), new Robust.Shared.Map.Tile(t, 0, 0));
+                }
+            }
+
+            Step("tiles painted");
+
+            try
+            {
+                var coords = new Robust.Shared.Map.EntityCoordinates(gridUid, new System.Numerics.Vector2(0.5f, 0.5f));
+                var spawned = entMan.SpawnEntity("ToolboxEmergency", coords);
+                Step($"spawned {spawned} ({coords})");
+
+                // Diagnostic: spawn a well-known multi-state RSI entity (Hawaiian pizza) so the
+                // wrong-sprite fix can be verified visually. Positioned to project to the bottom-left
+                // corner of the screen, clear of the main-menu overlay.
+                var pizzaCoords = new Robust.Shared.Map.EntityCoordinates(gridUid, new System.Numerics.Vector2(-5f, -4f));
+                var pizza = entMan.SpawnEntity("FoodPizzaPineapple", pizzaCoords);
+                System.Console.WriteLine($"[worldtest] spawned pizza {pizza}");
+            }
+            catch (Exception e)
+            {
+                System.Console.WriteLine($"[worldtest] (non-fatal) sprite spawn failed: {e.GetType().Name}: {e.Message}");
+            }
+
+            var eye = new Robust.Client.Graphics.FixedEye
+            {
+                Position = new Robust.Shared.Map.MapCoordinates(new System.Numerics.Vector2(1.5f, 0.5f), mapId),
+                Zoom = new System.Numerics.Vector2(2f, 2f),
+            };
+            Step($"eye built map={mapId}");
+
+            var clyde = Robust.Client.Graphics.Clyde.ClydeWebGL.Current;
+            if (clyde == null)
+                throw new InvalidOperationException("ClydeWebGL not current");
+
+            clyde.InstallWorldTest(eye);
+            Step($"eye installed map={mapId} grid={gridUid}");
+        }
+        catch (Exception e)
+        {
+            System.Console.WriteLine($"[worldtest] FAILED at {e.TargetSite?.DeclaringType}.{e.TargetSite?.Name} msgs: {e.Message}");
+            throw;
+        }
+    }
+}

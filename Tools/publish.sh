@@ -45,6 +45,16 @@ fi
 echo "[publish] cleaning bin/publish (pure build output)..."
 rm -rf bin/publish
 
+# Regenerate the pruned TerraFX.Interop stubs BEFORE publish. The engine DLLs (Robust.Client /
+# Robust.Shared) reference TerraFX types only in desktop-gated code paths that never execute in
+# the browser, but mono-wasm still needs those types resolvable at runtime (e.g. a field of type
+# TerraFX.Interop.Windows.HANDLE in Robot.PrecisionSleepWindowsHighResolution), so we cannot omit
+# the assemblies entirely. nativelib/stub/*.dll are Cecil-pruned copies preserving just the
+# referenced type surface (~4.7MB + 0.2MB vs ~27.8MB), which the csproj references in place of the
+# real interop DLLs. This removes ~23MB of AOT'd interop wasm from the download.
+echo "[publish] regenerating pruned TerraFX stubs..."
+dotnet run --project Tools/PruneTerraFX/PruneTerraFX.csproj -c Release --no-launch-profile
+
 echo "[publish] dotnet publish -c Release (AOT; this can take several minutes)..."
 dotnet publish -c Release -o bin/publish SSMV.WebClient.csproj
 

@@ -364,11 +364,16 @@ public static class EngineBootProbe
                 var cfg = IoCManager.Resolve<Robust.Shared.Configuration.IConfigurationManager>();
                 cfg.SetCVar(Robust.Shared.CVars.NetConnectionTimeout, 90f);
                 cfg.SetCVar(Robust.Shared.CVars.MaximumHandshakeAttempts, 40);
-                // The browser WebSocket game relay reports a wildly inflated ping (~400-750ms over a
-                // ~0ms loopback link), which normally pushes small-engine prediction ~1s ahead of the
-                // authoritative state and makes the local player snap back and forth. Keep prediction
-                // enabled (responsive controls) but bound its ping-derived run-ahead to ~2 ticks.
-                cfg.SetCVar(Robust.Shared.CVars.NetPredictMaxLagTicks, 2);
+                // NOTE: the browser WebSocket game relay used to report a wildly inflated ping
+                // (~400-750ms over a ~0ms loopback link) because the game datagram transport was
+                // coupled to the render frame: datagrams only left the browser once per rAF frame and
+                // inbound WS messages were only serviced after the whole (long) frame completed, so
+                // Lidgren's measured RTT absorbed 1-2 full frame dwells. That inflated the ping-derived
+                // prediction run-ahead and made the local player snap back and forth. This is now fixed
+                // at the source (WebClient/Renderer: mid-frame event-loop yields in FrameDriver.OnFrame
+                // + a frame-independent outbound flush pump in WebSocketTransport/ssmv.webgl.js), so we
+                // no longer clamp net.predict_max_lag_ticks (default 1000 = desktop behavior; the clamp
+                // cvar remains available if a residual environment ever needs it).
             }
             catch
             {

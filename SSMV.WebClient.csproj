@@ -14,13 +14,14 @@
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
 
     <!--
-      Exclude the PruneTerraFX helper project (nested under Tools/) from this project's default
-      compile/item globs. Without this, its source and obj/-generated AssemblyInfo.cs get pulled
-      into the web project and collide with the web project's own generated attributes
-      (CS0579 duplicate attribute errors).
+      Contain the default source glob to this project. Nested helper projects under Tools/ (e.g.
+      PruneTerraFX, NetLatencyBench) must NOT be compiled into the web assembly: their .cs and their
+      obj/-generated AssemblyInfo.cs/*AssemblyAttributes.cs would collide with this project's own
+      generated attributes (CS0579 duplicate attribute errors). Use forward slashes so the excludes
+      actually match on Linux (a backslash glob does not).
     -->
-    <DefaultItemExcludes>$(DefaultItemExcludes);Tools\PruneTerraFX\**</DefaultItemExcludes>
-    <DefaultItemExcludes>$(DefaultItemExcludes);nativelib\stub\**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Tools/**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);nativelib/stub/**</DefaultItemExcludes>
 
     <!--
       Engine assemblies are consumed from the engine's own flat build output

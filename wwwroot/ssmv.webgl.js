@@ -1754,6 +1754,24 @@
         wsSock = null; wsOpen = false;
     }
 
+    // Outbound game-datagram pump: flush frames queued by the .NET Lidgren network thread on a
+    // fast, frame-independent cadence instead of only once per rAF frame (see
+    // WebSocketTransport.Pump). This timer can only fire while the JS main thread is free (it
+    // cannot run inside OnFrame), so it never competes with rendering; combined with the mid-frame
+    // yields in FrameDriver.OnFrame it removes the render-cadence coupling that inflated the
+    // client's measured ping to ~400-750ms over a ~0ms loopback link (see BUGS.md BUG-003). No-op
+    // while the WS is closed or no pump is up-to-date; Pump() itself is a no-op when the .NET
+    // queue is empty, so the interop cost of this timer is negligible.
+    let pumpBusy = false;
+    setInterval(function () {
+        if (!wsOpen || !window.DotNet || pumpBusy) return;
+        pumpBusy = true;
+        DotNet.invokeMethodAsync("SSMV.WebClient", "Pump")
+            .catch(function (e) {})
+            .then(function () { pumpBusy = false; });
+    }, 8);
+
+
     window.SSMVWebGL = {
         init: init,
         getScreenSize: function () { return [canvas ? canvas.width : 1280, canvas ? canvas.height : 720]; },

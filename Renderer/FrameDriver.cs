@@ -380,6 +380,20 @@ public static partial class FrameDriver
             System.Console.WriteLine($"[frame] engine frame failed: {e.GetType().Name}: {e.Message}");
         }
 
+        // Yield to the browser event loop between the engine simulation and the (longest) render
+        // slice. The whole OnFrame used to run as ONE synchronous wasm call, so the JS main thread
+        // never returned to the event loop until the entire frame (engine + render + flush) was done.
+        // WebSocket events (inbound pongs, the outbound flush pump in ssmv.webgl.js) can only run
+        // while the main thread is free, so every game datagram paid 1-2 full frame dwells on top of
+        // the real network RTT -> the web client measured "ping" was inflated to 400-750ms over a
+        // ~0ms loopback link (see WebClient/BUGS.md BUG-003). Bound how long inbound datagrams are
+        // starved by splitting the frame here; a real event-loop turn also lets the outbound pump
+        // flush a ping that was queued during the previous frame.
+        // NOTE: if this TaskScheduler fast-paths Task.Yield on a future wasm runtime (no real JS
+        // event-loop turn, i.e. the diagnostic ping stays inflated), switch to `await Task.Delay(1)`
+        // which forces a real macrotask boundary at a small per-frame cost.
+        await Task.Yield();
+
         if (_clyde != null)
         {
             try
@@ -393,6 +407,11 @@ public static partial class FrameDriver
                 System.Console.WriteLine($"[frame] render failed: {e}");
             }
         }
+
+        // Second event-loop turn after the longest slice: inbound datagrams that arrived during the
+        // render (e.g. the pong for a ping flushed at the start of this frame) can now be handed to
+        // the Lidgren network thread, instead of sitting buffered until this frame fully completes.
+        await Task.Yield();
 
         try
         {

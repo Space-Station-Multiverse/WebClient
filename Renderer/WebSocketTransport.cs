@@ -56,6 +56,23 @@ public static partial class WebSocketTransport
         }
     }
 
+    /// <summary>
+    /// High-frequency outbound pump driven by JS (ssmv.webgl.js) on a short interval instead of
+    /// only once per render frame. Game datagrams queued by the Lidgren network thread used to sit
+    /// in <see cref="PendingOutbound"/> until the next rAF frame flushed them, so a ping recorded by
+    /// the network thread was itself delayed by up to a full frame before it ever left the browser
+    /// (and the returning pong was additionally starved until the frame ended) — inflating the
+    /// client's measured RTT to hundreds of ms on slow web environments. Pumping outbound at a fast,
+    /// frame-independent cadence whenever the main thread is free (this is only ever invoked from a
+    /// JS timer, which cannot run while OnFrame is executing) removes the render-cadence coupling.
+    /// No-op when the queue is empty, so the overhead is negligible.
+    /// </summary>
+    [JSInvokable]
+    public static void Pump()
+    {
+        FlushPendingOutbound();
+    }
+
     /// <summary>Opens a WebSocket to the given URL (e.g. ws://host:1212 or ws://host:port/api/game).</summary>
     public static async Task<bool> ConnectAsync(string url)
     {

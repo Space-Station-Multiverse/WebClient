@@ -427,6 +427,16 @@ public static partial class FrameDriver
         WebProf.Frame(WebProf.OnFrameSlot, false);
         WebProf.LogIfDue();
 
+        // Light-FBO self-heal: if per-pixel lighting is in the fallback state after a transient
+        // light-pass failure, periodically ask JS to re-create the FBO (it can't self-heal on its
+        // own in fallback, because the light pass only runs while lighting is enabled).
+        _lightProbeFrames++;
+        if (_lightProbeFrames >= 240 && !SSMV.WebClient.Renderer.WebGlBridge.LightingSupported)
+        {
+            _lightProbeFrames = 0;
+            _ = SSMV.WebClient.Renderer.WebGlBridge.ProbeLightingRecoveryAsync();
+        }
+
         // Periodic diagnostics for the wasm memory ceiling (helps attribute residual OOMs).
         _diagFrames++;
         if (_diagFrames % 240 == 1)
@@ -990,4 +1000,5 @@ public static partial class FrameDriver
     private const int MaxQueuedTicks = 5;
 
     private static int _diagFrames;
+    private static int _lightProbeFrames;
 }

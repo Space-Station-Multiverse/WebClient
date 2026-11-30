@@ -33,6 +33,9 @@
 //  10 "light"     one additive point light, screen-space (7 floats: ndcX,ndcY,radiusPx,r,g,b,falloff)
 //  11 "lightbegin" start lit span: render the light FBO + apply light multiply to following draws
 //  12 "lightend"   end the lit span
+//  17 "csb"     batched textured world quads (var-length) — the C# side accumulates contiguous
+//               same-texture runs of world quads and sends each run as ONE command instead of one
+//               "tq" per quad; this appends into the shared tex run (instanced world pass).
 
 (function () {
     "use strict";
@@ -494,6 +497,42 @@
         texVertsCount += 6;
     }
 
+    // Bulk-append nQuads interleaved quads straight from the binary DataView into the tex vertex
+    // buffer. Payload per quad at `q0` (matching addTex's triangulation): 8 pos + 8 uv + 4 color,
+    // corners (a,b,c,d) -> triangles (a,b,c)(b,d,c). No per-quad intermediate arrays — the world
+    // pass already sent these quads as one batched run.
+    function appendTexRunBulk(dv, q0, nQuads) {
+        const need = (texVertsCount + nQuads * 6) * 8;
+        if (need > texVerts.length) {
+            const grown = new Float32Array(Math.max(need, texVerts.length * 2));
+            grown.set(texVerts);
+            texVerts = grown;
+        }
+        const v = texVerts;
+        let o = texVertsCount * 8;
+        let q = q0;
+        for (let k = 0; k < nQuads; k++) {
+            const a0 = dv.getFloat32(q, true), a1 = dv.getFloat32(q + 4, true);
+            const b0 = dv.getFloat32(q + 8, true), b1 = dv.getFloat32(q + 12, true);
+            const c0 = dv.getFloat32(q + 16, true), c1 = dv.getFloat32(q + 20, true);
+            const d0 = dv.getFloat32(q + 24, true), d1 = dv.getFloat32(q + 28, true);
+            const ua = dv.getFloat32(q + 32, true), va = dv.getFloat32(q + 36, true);
+            const ub = dv.getFloat32(q + 40, true), vb = dv.getFloat32(q + 44, true);
+            const uc = dv.getFloat32(q + 48, true), vc = dv.getFloat32(q + 52, true);
+            const ud = dv.getFloat32(q + 56, true), vd = dv.getFloat32(q + 60, true);
+            const r = dv.getFloat32(q + 64, true), g = dv.getFloat32(q + 68, true), bl = dv.getFloat32(q + 72, true), al = dv.getFloat32(q + 76, true);
+            q += 80;
+            v[o] = a0; v[o + 1] = a1; v[o + 2] = ua; v[o + 3] = va; v[o + 4] = r; v[o + 5] = g; v[o + 6] = bl; v[o + 7] = al; o += 8;
+            v[o] = b0; v[o + 1] = b1; v[o + 2] = ub; v[o + 3] = vb; v[o + 4] = r; v[o + 5] = g; v[o + 6] = bl; v[o + 7] = al; o += 8;
+            v[o] = c0; v[o + 1] = c1; v[o + 2] = uc; v[o + 3] = vc; v[o + 4] = r; v[o + 5] = g; v[o + 6] = bl; v[o + 7] = al; o += 8;
+            v[o] = b0; v[o + 1] = b1; v[o + 2] = ub; v[o + 3] = vb; v[o + 4] = r; v[o + 5] = g; v[o + 6] = bl; v[o + 7] = al; o += 8;
+            v[o] = d0; v[o + 1] = d1; v[o + 2] = ud; v[o + 3] = vd; v[o + 4] = r; v[o + 5] = g; v[o + 6] = bl; v[o + 7] = al; o += 8;
+            v[o] = c0; v[o + 1] = c1; v[o + 2] = uc; v[o + 3] = vc; v[o + 4] = r; v[o + 5] = g; v[o + 6] = bl; v[o + 7] = al; o += 8;
+        }
+        texVertsCount += nQuads * 6;
+        statBatched += nQuads;
+    }
+
     // ---- light FBO (per-pixel lighting) ----
 
     let lightingBrokenNotified = false;
@@ -634,6 +673,10 @@
     // Each shadow-casting light is masked by 2D stencil shadow volumes: for the light, the silhouette
     // edges of every nearby occluder polygon are extruded away from the light into the stencil buffer,
     // then the light's radial gradient is added only where the stencil is clear (unoccluded).
+    // Robustness: the whole pass is guarded — if any light/occluder fails mid-loop, we must not
+    // leave the world drawing with `litActive` false (the C# still emits FBO-white-tinted tiles for
+    // that frame, which render as a big WHITE floor when no lightmap is applied). On failure we
+    // notify the engine so it drops to the per-object-tint fallback on the next frame, and we log.
     function runLightPass() {
         flushBatch();
         if (!ensureLightResources()) {
@@ -643,10 +686,12 @@
             return; // stay unlit (fully bright) rather than sample a broken texture
         }
         _lp0 = performance.now();
-        const amb = pendingAmbient;
+        let amb = pendingAmbient;
+        let scissorWasOn = false;
+        try {
         // The FBO is full-screen: temporarily disable any active scissor so the clear and the
         // additive light quads aren't clipped to a screen sub-rect, then restore it.
-        const scissorWasOn = gl.isEnabled(gl.SCISSOR_TEST);
+        scissorWasOn = gl.isEnabled(gl.SCISSOR_TEST);
         if (scissorWasOn) gl.disable(gl.SCISSOR_TEST);
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, lightFbo);
@@ -672,6 +717,11 @@
         gl.bindBuffer(gl.ARRAY_BUFFER, lightVbo);
 
         for (const L of pendingLights) {
+            // One bad light (NaN geometry, missing mask, GL hiccup) must never abort the whole
+            // light pass: that would leave litActive=false for the frame while the engine still
+            // emitted FBO-white-tinted tiles => the whole floor renders WHITE. Skip the bad light
+            // instead (the next light resets the stencil/shadow state it may have dirtied).
+            try {
             const r = Math.max(0, L.rad);
             const hw = r / Math.max(1, canvas.width / 2);
             const hh = r / Math.max(1, canvas.height / 2);
@@ -743,6 +793,9 @@
             gl.stencilFunc(gl.NOTEQUAL, 1, 0xFF); // draw only where stencil == 0 (lit)
             gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
             gl.drawArrays(gl.TRIANGLES, 0, 6);
+            } catch (e) {
+                console.error("SSMVWebGL: light span failed for one light (skipped): " + e);
+            }
         }
 
         gl.disable(gl.STENCIL_TEST);
@@ -766,6 +819,23 @@
         pendingLights = [];
         // Keep pendingOccluders: the FOV pass later in the same world span reuses them.
         pendingAmbient = [1, 1, 1];
+        } catch (e) {
+            // If any light/occluder/blur op threw, we must NOT leave the engine rendering its
+            // FBO-white-tinted world with litActive=false (=> whole floor draws WHITE). Tell the
+            // engine the light FBO is unreliable so it drops to the per-object tint next frame
+            // (tiles are then shaded, never white), restore GL state, and skip this span.
+            console.error("SSMVWebGL: light pass failed (skipping span): " + e);
+            notifyLightingBroken();
+            try {
+                gl.disable(gl.STENCIL_TEST);
+                gl.colorMask(true, true, true, true);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.viewport(0, 0, canvas.width, canvas.height);
+                gl.enable(gl.BLEND);
+                gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+                if (scissorWasOn) gl.enable(gl.SCISSOR_TEST);
+            } catch (e2) { /* ignore */ }
+        }
     }
 
     const EMPTY_F32 = new Float32Array(0);
@@ -947,8 +1017,15 @@
         if (!tileVertCount) return;
         const t = textures[tileAtlasTex];
         if (!t) return;
+        // The cached layer stores FBO-time WHITE-tinted geometry; it is only correct when the
+        // per-pixel lightmap is actually available. If we're inside a lit span but the light FBO is
+        // not ready (broken/after a resize), skip it rather than paint the whole floor white.
+        if (litActive && !lightReady) return;
         flushBatch();
         gl.useProgram(texProgram);
+        // drawTexBatch always sets uScreenSize; this signed layer must too (it is consumed by the
+        // fragment shader's lightmap sampling — a stale value after a resize would shift it).
+        gl.uniform2f(uScreenSizeLoc, canvas.width, canvas.height);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, t.tex);
         gl.uniform1i(uTexLoc, 0);
@@ -1341,6 +1418,30 @@
                         runFovPass(dv.getFloat32(off, true), dv.getFloat32(off + 4, true));
                         off += 8;
                         break;
+                    case 17: { // "csb": batched textured world quads (var-length) — instanced world pass
+                        // Payload: [int32 nbytes][float texId][then 20 floats/quad: 8 pos + 8 uv + 4 color].
+                        // The C# world pass accumulates contiguous same-texture runs of world quads and
+                        // sends each run as ONE command instead of one "tq" per quad, so this handler
+                        // bulk-appends into the shared tex vertex buffer (no per-quad parse / array
+                        // allocation). Draw order + light-span state are identical to the per-quad stream
+                        // because the run lands in the same texVerts run the immediate "tq" commands use
+                        // (flushed at "lightend" with litActive still true).
+                        const nbytes = dv.getInt32(off, true);
+                        const p = off + 4;
+                        if (nbytes < 0 || p + nbytes > effLen) {
+                            console.error("SSMVWebGL: csb payload out of range (nbytes=" + nbytes + ")");
+                            off = effLen;
+                            break;
+                        }
+                        off += 4 + nbytes;
+                        const csbTexId = Math.trunc(dv.getFloat32(p, true));
+                        const nQuads = (nbytes - 4) / 80; // 80 bytes / quad (20 floats)
+                        if (!textures[csbTexId]) { statOpaque++; break; }
+                        if (nQuads < 1) break;
+                        beginTexRun(csbTexId);
+                        appendTexRunBulk(dv, p + 4, nQuads);
+                        break;
+                    }
                     default:
                         console.warn("SSMVWebGL: unknown binary op " + op);
                         // Unknown op: skip its args blob based on the table so we never wedge the loop.

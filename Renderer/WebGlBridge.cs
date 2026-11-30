@@ -43,6 +43,7 @@ namespace SSMV.WebClient.Renderer;
         private const byte OpTileUpload = 14; // cached tile layer geometry (var-length: int32 nbytes + atlasId + interleaved verts)
         private const byte OpTileDraw = 15;   // redraw the cached tile layer (0)
         private const byte OpFov = 16;        // FOV shadow overlay (2 floats: eye NDC x,y)
+        private const byte OpCsb = 17;        // batched textured world quads (var-length: int32 nbytes + texId + quads)
 
         private static byte OpcodeFor(string op, int argCount)
         {
@@ -71,6 +72,25 @@ namespace SSMV.WebClient.Renderer;
         internal static void SetLightingSupported(bool value)
         {
             LightingSupported = value;
+        }
+
+        /// <summary>Recovery probe for the per-pixel light FBO. When lighting is in the fallback
+        /// (broken) state, the JS no longer runs the light pass, so it can never self-heal on its
+        /// own. Periodically ask JS to re-attempt the FBO creation; on success the JS resets its
+        /// own broken flag and we restore per-pixel lighting here.</summary>
+        public static async Task ProbeLightingRecoveryAsync()
+        {
+            if (_js == null || LightingSupported)
+                return;
+            try
+            {
+                if (await _js.InvokeAsync<bool>("SSMVWebGL.lightingSupported"))
+                    LightingSupported = true;
+            }
+            catch
+            {
+                // keep the fallback; will probe again later
+            }
         }
 
         /// <summary>Current browser canvas/backing resolution. The web renderer runs at the real
@@ -165,6 +185,9 @@ namespace SSMV.WebClient.Renderer;
         var length = Batch.Length;
         var position = Batch.Position;
         var count = _cmdCount;
+        var wbVertsCount = _wbVertsCount;
+        var wbTexId = _wbTexId;
+        var wbCount = _wbCount;
         try
         {
             draw();
@@ -174,6 +197,14 @@ namespace SSMV.WebClient.Renderer;
             Batch.SetLength(length);
             Batch.Position = position;
             _cmdCount = count;
+            // A nested render-target callback (offscreen dummy target in the browser) can draw
+            // world quads that accumulate into the active world batch. Those must be discarded
+            // too, otherwise the (invisible) callback geometry leaks into the main stream on the
+            // next FlushWorldBatch (e.g. GridStencilSystem's white wall mask over the floor).
+            if (_wbVertsCount != wbVertsCount)
+                _wbVertsCount = wbVertsCount;
+            _wbTexId = wbTexId;
+            _wbCount = wbCount;
         }
     }
 
@@ -308,6 +339,113 @@ namespace SSMV.WebClient.Renderer;
         _cmdCount++;
     }
 
+    // ---- batched world texture quads ("csb": instanced geometry for the dynamic world pass) ----
+    // The world pass emits thousands of textured quads per frame (entity sprites + overlay panels +
+    // tile geometry on cache-miss frames). Emitting one "tq" command per quad puts a per-quad
+    // opcode + payload into the binary stream, and forces a per-quad JS DataView parse + per-quad
+    // JS array allocations in ssmv.webgl.js drawTq. Instead, contiguous same-texture runs of world
+    // quads are accumulated here and flushed as ONE var-length command whose payload the JS
+    // bulk-copies into the shared vertex buffer (no per-quad parse). The C# side flushes each run at
+    // exactly the stream position its first quad would have had, and the JS appends into the same
+    // texVerts run that immediate "tq" commands use, so draw order and light-span state (the
+    // flushBatch at "lightend" draws while litActive is still true) are byte-identical to the
+    // per-quad stream.
+    //
+    // Payload (all float32 LE): [texId, then per quad: 8 pos + 8 uv + 4 color] (20 floats/quad,
+    // NDC already computed by the caller). The JS triangulates each quad (a,b,c)(b,d,c) exactly as
+    // addTex does and appends to the tex run.
+    private static bool _wbActive;
+    private static int _wbTexId;
+    private static int _wbCount;
+    private static float[] _wbVerts = new float[1 << 14];
+    private static int _wbVertsCount;
+
+    /// <summary>Runtime A/B switch for the batched world-quad path (?nobatch=1). When false,
+    /// <see cref="CmdWorldTq"/> falls through to the per-quad <see cref="CmdTq"/> so the two code
+    /// paths can be measured on an identical scene.</summary>
+    public static bool WorldBatchingEnabled { get; set; } = true;
+
+    /// <summary>Starts accumulating world texture quads for this frame's world pass. Idempotent:
+    /// if already active, the previous accumulation is flushed first (keeps stream order).</summary>
+    public static void BeginWorldBatch()
+    {
+        FlushWorldBatch();
+        _wbActive = true;
+    }
+
+    /// <summary>Flushes the current accumulated texture run as one batched command. No-op (and safe
+    /// to call at any state boundary) when there is nothing pending or batching is inactive.</summary>
+    public static void FlushWorldBatch()
+    {
+        if (!_wbActive || _wbTexId == 0 || _wbVertsCount == 0)
+        {
+            _wbVertsCount = 0;
+            _wbTexId = 0;
+            return;
+        }
+
+        Batch.WriteByte(OpCsb);
+        Span<byte> lenbuf = stackalloc byte[4];
+        var nbytes = checked((_wbVertsCount + 1) * 4); // +1 for the texId float
+        BinaryPrimitives.WriteInt32LittleEndian(lenbuf, nbytes);
+        Batch.Write(lenbuf);
+        Span<byte> tmp = stackalloc byte[4];
+        BinaryPrimitives.WriteSingleLittleEndian(tmp, _wbTexId);
+        Batch.Write(tmp);
+        Batch.Write(MemoryMarshal.AsBytes(_wbVerts.AsSpan(0, _wbVertsCount)));
+        _cmdCount++;
+
+        _wbVertsCount = 0;
+        _wbTexId = 0;
+    }
+
+    /// <summary>Flushes + deactivates world batching. Must be called when the world pass ends so the
+    /// UI pass (and all later immediate commands) is never absorbed into a stale run.</summary>
+    public static void EndWorldBatch()
+    {
+        FlushWorldBatch();
+        _wbActive = false;
+    }
+
+    /// <summary>Batched variant of <see cref="CmdTq"/> for the world pass. When world batching is
+    /// active the quad is accumulated into the current texture run (flushing the previous run when
+    /// the texture changes). Otherwise it falls through to the per-quad <see cref="CmdTq"/> (the
+    /// UI / pseudo-world screen paths are unaffected). Allocation-free on the hot path.</summary>
+    internal static void CmdWorldTq(
+        int texId,
+        float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
+        float u0, float v0, float u1, float v1, float u2, float v2, float u3, float v3,
+        float r, float g, float b, float a)
+    {
+        if (!_wbActive || !WorldBatchingEnabled)
+        {
+            CmdTq(texId, x0, y0, x1, y1, x2, y2, x3, y3,
+                u0, v0, u1, v1, u2, v2, u3, v3, r, g, b, a);
+            return;
+        }
+
+        if (_wbTexId != 0 && _wbTexId != texId)
+            FlushWorldBatch();
+
+        if (_wbVertsCount + 20 > _wbVerts.Length)
+            Array.Resize(ref _wbVerts, Math.Max(_wbVerts.Length * 2, _wbVertsCount + 20));
+
+        _wbTexId = texId;
+        var v = _wbVerts;
+        var o = _wbVertsCount;
+        v[o] = x0; v[o + 1] = y0;
+        v[o + 2] = x1; v[o + 3] = y1;
+        v[o + 4] = x2; v[o + 5] = y2;
+        v[o + 6] = x3; v[o + 7] = y3;
+        v[o + 8] = u0; v[o + 9] = v0;
+        v[o + 10] = u1; v[o + 11] = v1;
+        v[o + 12] = u2; v[o + 13] = v2;
+        v[o + 14] = u3; v[o + 15] = v3;
+        v[o + 16] = r; v[o + 17] = g; v[o + 18] = b; v[o + 19] = a;
+        _wbVertsCount = o + 20;
+        _wbCount++;
+    }
+
     // Flush the per-frame batch to JS in bounded chunks (2 MiB each). A pathological frame can emit
     // tens of megabytes of commands (e.g. UI/tile mosaics); a single giant ToArray()->Uint8Array copy
     // was the residual OOM. Chunking bounds every allocation AND every JS interop copy. Sync interop
@@ -405,12 +543,12 @@ namespace SSMV.WebClient.Renderer;
         };
     }
 
-    /// <summary>Command arg byte count, handling the var-length occluder + tile-upload opcodes
-    /// (each carries an int32 byte-count header) by reading it from the buffer. Fixed-size ops
-    /// defer to the table.</summary>
+    /// <summary>Command arg byte count, handling the var-length occluder + tile-upload + world-quad
+    /// batch opcodes (each carries an int32 byte-count header) by reading it from the buffer.
+    /// Fixed-size ops defer to the table.</summary>
     private static int CommandArgBytesAt(byte[] buf, int off, byte op)
     {
-        if (op == OpOccl || op == OpTileUpload)
+        if (op == OpOccl || op == OpTileUpload || op == OpCsb)
         {
             if (off + 5 > buf.Length)
                 return 0;

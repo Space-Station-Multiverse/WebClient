@@ -309,6 +309,10 @@ namespace Robust.Client.Graphics.Clyde
 
         internal void EmitWorldRect(Vector2 a, Vector2 b, Vector2 c, Vector2 d, Color color)
         {
+            // A solid quad must land in the stream between texture runs; flush any pending world
+            // texture batch first so it draws before this solid (order-preserving, see WebGlBridge
+            // batched world quads).
+            SSMV.WebClient.Renderer.WebGlBridge.FlushWorldBatch();
             WebGlBridge.CmdRq(
                 Px(a.X), Py(a.Y), Px(b.X), Py(b.Y), Px(c.X), Py(c.Y), Px(d.X), Py(d.Y),
                 color.R, color.G, color.B, color.A);
@@ -317,8 +321,10 @@ namespace Robust.Client.Graphics.Clyde
         internal void EmitWorldTexQuad(Vector2 a, Vector2 b, Vector2 c, Vector2 d, float u0, float v0, float u1, float v1,
             int texId, Color color)
         {
-            // v passed directly (see EmitScreenTexQuad note — no 1-v flip).
-            WebGlBridge.CmdTq(texId,
+            // v passed directly (see EmitScreenTexQuad note — no 1-v flip). Batched into the
+            // current world texture run when the world pass is accumulating (see WebGlBridge
+            // CmdWorldTq); falls through to per-quad emit outside the world pass.
+            WebGlBridge.CmdWorldTq(texId,
                 Px(a.X), Py(a.Y), Px(b.X), Py(b.Y), Px(c.X), Py(c.Y), Px(d.X), Py(d.Y),
                 u0, v0, u1, v0, u0, v1, u1, v1,
                 color.R, color.G, color.B, color.A);
@@ -799,8 +805,18 @@ namespace Robust.Client.Graphics.Clyde
         private readonly List<float> _tileCacheVerts = new();
         private Box2? _tileCacheBox;
         private Matrix3x2 _tileCacheMatrix;
+        private int _tileCacheAtlasId = -1;
         private long _tileCacheFrame;
         private long _renderFrameNo;
+
+        /// <summary>Runtime A/B switch for the static-tile GPU instance cache (?tilecache=1). OFF by
+        /// default: the cached layer stores FBO-time (constant white) tile geometry, which renders a
+        /// large white patch if it is ever drawn while the JS light FBO is unavailable, and its
+        /// cached draw had scattered darker floor pixels in the real game (plus the 60-frame
+        /// staleness for tile edits). The batched per-tile path (the default) renders pixel-identical
+        /// to the original per-quad path. Enable for the stationary-camera perf win; the measured
+        /// tradeoffs are documented in PERF.md.</summary>
+        internal static bool TileCacheEnabled { get; set; } = false;
 
         private void GatherLights(IEye eye, Vector2 aabbCenter, Vector2 aabbSize)
         {
@@ -1206,6 +1222,13 @@ namespace Robust.Client.Graphics.Clyde
                     WebProf.End(WebProf.LightEmitSlot);
                 }
 
+                // Batch the dynamic world-pass geometry (overlays, grid tiles, entity sprites) into
+                // contiguous same-texture runs instead of per-quad commands (see WebGlBridge
+                // CmdWorldTq). The JS flushes the tex run at "lightend" (while litActive is true) and
+                // at the FOV boundary, so the stream position of every run matches the equivalent
+                // per-quad command and lighting/draw order are unchanged.
+                SSMV.WebClient.Renderer.WebGlBridge.BeginWorldBatch();
+
                 WebProf.Begin(WebProf.OverlaysSlot);
                 DrawWorldOverlays(vp, eye, Robust.Shared.Enums.OverlaySpace.WorldSpaceBelowWorld);
                 WebProf.End(WebProf.OverlaysSlot);
@@ -1225,6 +1248,9 @@ namespace Robust.Client.Graphics.Clyde
                 // Close the lit span before the FOV overlay: the overlay is a plain framebuffer
                 // operation and must not run while the world light span is armed (doing so left
                 // later textured UI styleboxes sampling the stale lightmap -> green tree rows).
+                // Flush the accumulated lit world geometry first so the JS "lightend" flushBatch
+                // draws it while the lightmap is still armed.
+                SSMV.WebClient.Renderer.WebGlBridge.FlushWorldBatch();
                 if (litArmed)
                 {
                     WebGlBridge.Cmd("lightend");
@@ -1236,6 +1262,7 @@ namespace Robust.Client.Graphics.Clyde
                 if (fovActive)
                 {
                     var eyeNdc = WorldToNdc(eye.Position.Position + eye.Offset);
+                    SSMV.WebClient.Renderer.WebGlBridge.FlushWorldBatch();
                     WebGlBridge.CmdFov(eyeNdc.X, eyeNdc.Y);
                 }
 
@@ -1259,6 +1286,9 @@ namespace Robust.Client.Graphics.Clyde
                 {
                     try { WebGlBridge.Cmd("lightend"); } catch { }
                 }
+                // Flush + deactivate the world quad batch so the UI pass (which emits its own
+                // per-quad commands) is never absorbed into a stale texture run.
+                try { SSMV.WebClient.Renderer.WebGlBridge.EndWorldBatch(); } catch { }
                 WebProf.End(WebProf.WorldSlot);
                 _fboLightActive = false;
                 WorldHandle.SetBaseTransform(Matrix3x2.Identity);
@@ -1464,17 +1494,22 @@ namespace Robust.Client.Graphics.Clyde
             // when the camera hasn't moved and the refresh interval hasn't elapsed, skip the whole
             // per-tile enumeration and just re-draw the geometry already uploaded to the GPU. This
             // removes the per-tile C# cost + the per-frame tile command stream for the static world.
-            // Tile edits are picked up on the periodic refresh (see TileCacheRefreshFrames) or when
-            // the camera moves; that staleness window is a documented tradeoff (BUGS.md).
-            // Keep the static-tile cache disabled: stale cached NDC geometry/atlas data has caused
-            // intermittent white/missing ground tiles when the camera or atlas changes between
-            // refreshes. Per-tile draws are still batched by the JS texture run, so this trades a
-            // little CPU for deterministic tiles.
-            var canCache = false;
+            // Invalidation is strict and conservative:
+            //   * _fboLightActive must hold (tile colours are then constant white; if lighting mode
+            //     flips to the per-object-tint fallback, canCache goes false so tiles are re-emitted
+            //     per-frame with the real tint — no stale geometry can survive a mode change).
+            //   * SameBox (world AABB) catches camera translation (+ the Enlarged(1) margin absorbs
+            //     sub-tile drift), SameMatrix catches rotation/viewport/screen changes (the NDC
+            //     geometry is only valid for the exact projection that produced it).
+            //   * the tile-texture atlas id must be unchanged (a regenerated atlas invalidates UVs).
+            // Tile edits appear on the periodic refresh (see TileCacheRefreshFrames) — the
+            // documented staleness tradeoff (BUGS.md).
+            var canCache = _fboLightActive && TileCacheEnabled;
             if (canCache && _tileCacheBox is { } cachedBox &&
                 _renderFrameNo - _tileCacheFrame < TileCacheRefreshFrames &&
                 SameBox(cachedBox, worldAABB) &&
-                SameMatrix(_tileCacheMatrix, _worldToPixel))
+                SameMatrix(_tileCacheMatrix, _worldToPixel) &&
+                _tileCacheAtlasId == atlasId)
             {
                 SSMV.WebClient.Renderer.WebGlBridge.CmdTileDraw();
                 return;
@@ -1549,6 +1584,7 @@ namespace Robust.Client.Graphics.Clyde
                 SSMV.WebClient.Renderer.WebGlBridge.CmdTileUpload(atlasId, _tileCacheVerts);
                 _tileCacheBox = worldAABB;
                 _tileCacheMatrix = _worldToPixel;
+                _tileCacheAtlasId = atlasId;
                 _tileCacheFrame = _renderFrameNo;
                 _cacheTiles = false;
             }
@@ -1656,7 +1692,7 @@ namespace Robust.Client.Graphics.Clyde
             }
             else
             {
-                WebGlBridge.CmdTq(atlasId,
+                WebGlBridge.CmdWorldTq(atlasId,
                     Px(p0.X), Py(p0.Y),   // south-west
                     Px(p1.X), Py(p1.Y),   // south-east
                     Px(p2.X), Py(p2.Y),   // north-west

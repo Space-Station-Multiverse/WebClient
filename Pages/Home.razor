@@ -99,7 +99,7 @@
             // Web playability: skip the huge one-shot RSI/texture preload for the paths that need to
             // reach gameplay quickly (autoconnect) or render a synthetic world (worldtest). Sprites
             // then load on demand. Set BEFORE boot so the StartupContinue preload is actually skipped.
-            var skipPreload = Nav.Uri.Contains("autoconnect=1") || Nav.Uri.Contains("worldtest=1");
+            var skipPreload = Nav.Uri.Contains("autoconnect=1") || Nav.Uri.Contains("worldtest=");
 
             // Renderer must be usable before textures can be created; init it first for rendertest.
             WebGlBridge.SetRuntime(JS);
@@ -283,14 +283,29 @@
             // Diagnostic that renders a synthetic browser-side world (grid tiles + a sprite entity)
             // through the real world pass, so the grid/entity pipeline can be verified without a
             // networked game. ?worldtest=1 (after a full content boot so tile defs exist).
-            if (Nav.Uri.Contains("worldtest=1") && !renderTest)
+            // ?worldtest=N spawns N sprite entities (a controlled stress scene; the eye is fixed, so
+            // on a static camera the world pass is fully deterministic for A/B perf measurement).
+            if (Nav.Uri.Contains("worldtest=") && !renderTest)
             {
                 try
                 {
+                    // Runtime A/B switches let the same build measure the batched world pass vs the
+                    // per-quad path on an identical scene (PERF.md):
+                    //   ?nobatch=1     : disable world-quad batching (per-quad "tq" emit)
+                    //   ?tilecache=1   : enable the opt-in static-tile GPU instance cache
+                    //   ?notilecache=1 : ensure the tile cache is off (the default)
+                    if (Nav.Uri.Contains("nobatch=1"))
+                        Renderer.WebGlBridge.WorldBatchingEnabled = false;
+                    if (Nav.Uri.Contains("notilecache=1"))
+                        Robust.Client.Graphics.Clyde.ClydeWebGL.TileCacheEnabled = false;
+                    if (Nav.Uri.Contains("tilecache=1"))
+                        Robust.Client.Graphics.Clyde.ClydeWebGL.TileCacheEnabled = true;
+
                     await SetStatus("installing world test scene (grid + tiles + sprite)...");
-                    InstallWorldTestScene();
+                    var count = GetQueryParam("worldtest") is { } wc && int.TryParse(wc, out var wcn) ? wcn : 2;
+                    InstallWorldTestScene(count);
                     await SetStatus("running: world render test (tiles + sprite)");
-                    System.Console.WriteLine("[worldtest] installed synthetic world scene");
+                    System.Console.WriteLine($"[worldtest] installed synthetic world scene (entities={count})");
                 }
                 catch (Exception e)
                 {
@@ -391,8 +406,10 @@
         host.Contains(':') && !host.StartsWith('[') ? "[" + host + "]" : host;
 
     /// <summary>Builds a tiny map/grid with floor tiles + a visible sprite entity and installs an
-    /// eye/viewport on <see cref="ClydeWebGL"/> so the world-render pass draws it (?worldtest=1).</summary>
-    private static void InstallWorldTestScene()
+    /// eye/viewport on <see cref="ClydeWebGL"/> so the world-render pass draws it (?worldtest=1).
+    /// <paramref name="spriteCount"/> spawns that many sprite entities packed near the eye (a fixed,
+    /// deterministic stress scene for the A/B world-pass benchmark — see PERF.md).</summary>
+    private static void InstallWorldTestScene(int spriteCount = 2)
     {
         void Step(string what)
             => System.Console.WriteLine($"[worldtest] step: {what}");
@@ -409,6 +426,21 @@
             var mapUid = mapSys.CreateMap(out var mapId);
             Step($"map created mapId={mapId} mapUid={mapUid}");
 
+            // The default map ambient light is black (SS14), which would render the synthetic world
+            // invisible in screenshots / GPU checks. Set a bright ambient so the floor + entities are
+            // clearly visible (the FBO light path multiplies by this; tile colours stay constant =>
+            // the tile cache remains valid).
+            try
+            {
+                var mapLight = entMan.EnsureComponent<Robust.Shared.Map.Components.MapLightComponent>(mapUid);
+                mapLight.AmbientLightColor = new Robust.Shared.Maths.Color(0.85f, 0.85f, 0.95f, 1f);
+                Step("map ambient light set");
+            }
+            catch (Exception e)
+            {
+                System.Console.WriteLine($"[worldtest] (non-fatal) ambient light set failed: {e.GetType().Name}: {e.Message}");
+            }
+
             var gridEnt = mapSys.CreateGridEntity(mapId);
             var gridUid = gridEnt.Owner;
             var grid = gridEnt.Comp;
@@ -419,9 +451,9 @@
             var mono = tileDefs.TryGetDefinition("FloorSteelMono", out var monoDef) ? monoDef : floor;
             Step($"tile defs: floor={floor.TileId} ({floor.ID})");
 
-            for (var x = -6; x < 9; x++)
+            for (var x = -14; x <= 14; x++)
             {
-                for (var y = -6; y < 7; y++)
+                for (var y = -10; y <= 10; y++)
                 {
                     var isCenter = x >= -1 && x <= 2 && y >= -1 && y <= 2;
                     var t = isCenter ? mono.TileId : floor.TileId;
@@ -433,16 +465,30 @@
 
             try
             {
-                var coords = new Robust.Shared.Map.EntityCoordinates(gridUid, new System.Numerics.Vector2(0.5f, 0.5f));
-                var spawned = entMan.SpawnEntity("ToolboxEmergency", coords);
-                Step($"spawned {spawned} ({coords})");
+                // Stress scene: pack `spriteCount` visible sprite entities densely around the eye so
+                // they are all on screen at the fixed camera (deterministic, A/B-able). Distinct
+                // prototypes exercise texture-run switching; most share a texture so the world-pass
+                // batching is exercised with a controlled batch profile.
+                for (var i = 0; i < spriteCount; i++)
+                {
+                    var cx = (i % 16) - 8;
+                    var cy = (i / 16) % 8;
+                    var coords = new Robust.Shared.Map.EntityCoordinates(gridUid,
+                        new System.Numerics.Vector2(0.5f + cx * 0.5f, 0.5f + cy * 0.5f));
+                    var proto = i % 3 == 0 ? "FoodPizzaPineapple" : i % 3 == 1 ? "ToolboxEmergency" : "ToolboxElectrical";
+                    try
+                    {
+                        entMan.SpawnEntity(proto, coords);
+                    }
+                    catch
+                    {
+                        // non-fatal: some prototypes may not load without the content pack
+                    }
+                }
 
-                // Diagnostic: spawn a well-known multi-state RSI entity (Hawaiian pizza) so the
-                // wrong-sprite fix can be verified visually. Positioned to project to the bottom-left
-                // corner of the screen, clear of the main-menu overlay.
-                var pizzaCoords = new Robust.Shared.Map.EntityCoordinates(gridUid, new System.Numerics.Vector2(-5f, -4f));
-                var pizza = entMan.SpawnEntity("FoodPizzaPineapple", pizzaCoords);
-                System.Console.WriteLine($"[worldtest] spawned pizza {pizza}");
+                var coordsHub = new Robust.Shared.Map.EntityCoordinates(gridUid, new System.Numerics.Vector2(0.5f, 0.5f));
+                var spawned = entMan.SpawnEntity("ToolboxEmergency", coordsHub);
+                Step($"spawned {spawned} ({coordsHub})");
             }
             catch (Exception e)
             {

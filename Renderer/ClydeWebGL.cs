@@ -53,6 +53,95 @@ namespace Robust.Client.Graphics.Clyde
         private int _uiWarned;
         private UIBox2i? _scissor;
 
+        // ---- UI compositing (opt-in ?uicache=1) ----
+        // The immediate-mode engine UI redraws every control every frame (~30 ms "ui" slot in-game,
+        // of which the world viewport is the bulk). With UI compositing on, the static HUD chrome is
+        // baked once into an offscreen texture (JS ui-cache FBO) and re-blitted each frame while the
+        // WORLD is rendered live separately, so frames where the UI did not change skip the engine's
+        // whole control-tree draw. The cache is invalidated on input (hover/focus/values), on resize
+        // (the JS cache FBO is dropped), and on a periodic forced refresh (animated HUD sprites
+        // update at that reduced cadence — a documented tradeoff of this experiment).
+        public static bool UiCompositeEnabled;
+        public static int UiCacheRefreshPeriod = 6;   // frames between forced chrome re-bakes
+        /// <summary>Set by FrameDriver when anything could have changed the UI (input, resize).</summary>
+        public static bool UiCacheDirty;
+        /// <summary>Per-window diagnostics: how many frames the chrome was served from the cache vs re-baked.</summary>
+        public static int UiCacheHits;
+        public static int UiCacheRebuilds;
+        private bool _uiCacheCaptureMode;
+        private Viewport? _mainClydeViewport;
+        private int _uiCacheFramesSinceRefresh;
+
+        // UI-compositing invalidation is driven by real UI change signals, NOT blanket input:
+        //   * hierarchy/visibility changes (windows popping up, controls added/removed/re-parented/
+        //     shown/hidden — e.g. an admin ahelp window) via Control.OnChildAdded/Removed/
+        //     VisibilityChanged hooks installed on the UI roots (and propagated to new children)
+        //   * a hover TRANSITION (Control entered/exited/selection changed) — narrow, so WASD
+        //     movement (no hover change) does not force a re-bake
+        //   * window resize (screen-sized cache)
+        //   * a periodic forced refresh (for values/animations that change without any of the above)
+        // This replaces the earlier coarse key/mouse invalidation that defeated the cache while the
+        // player moved (holding WASD) and missed admin popups (no input involved).
+        private static readonly System.Collections.Generic.HashSet<Robust.Client.UserInterface.Control> _uiCacheHooked = new();
+        private static bool _uiCacheHooksInstalled;
+        private static int _uiCacheHookSerial;
+        private Robust.Client.UserInterface.Control? _uiCacheLastHover;
+
+        private static void UiCacheOnUiChanged(Robust.Client.UserInterface.Control _)
+        {
+            UiCacheDirty = true;
+        }
+
+        private static void UiCacheOnChildAdded(Robust.Client.UserInterface.Control child)
+        {
+            UiCacheDirty = true;
+            if (ClydeWebGL.Current is { } cur)
+                cur.HookUiControlTree(child);
+        }
+
+        /// <summary>Recursively hooks a control subtree for hierarchy/visibility changes.</summary>
+        private void HookUiControlTree(Robust.Client.UserInterface.Control root)
+        {
+            if (!UiCompositeEnabled || root == null)
+                return;
+            // Guard against re-subscription (controls are moved between parents) and unbounded
+            // growth in long sessions (re-hook from scratch periodically).
+            if (_uiCacheHooked.Add(root))
+            {
+                root.OnChildAdded += UiCacheOnChildAdded;
+                root.OnChildRemoved += UiCacheOnUiChanged;
+                root.OnVisibilityChanged += UiCacheOnUiChanged;
+            }
+            foreach (var child in root.Children)
+                HookUiControlTree(child);
+        }
+
+        private void InstallUiCacheHooks(Robust.Client.UserInterface.IUserInterfaceManagerInternal ui)
+        {
+            if (_uiCacheHooksInstalled)
+            {
+                // Settlement: if the subscription set has grown past a sane bound (controls are never
+                // unsubscribed on destruction), rebuild it to avoid a slow leak.
+                if (++_uiCacheHookSerial >= 4096 && _uiCacheHooked.Count >= 2048)
+                {
+                    _uiCacheHookSerial = 0;
+                    _uiCacheHooked.Clear();
+                    _uiCacheHooksInstalled = false;
+                }
+                return;
+            }
+
+            // Clear any partial state from a previous install.
+            _uiCacheHooked.Clear();
+            if (ui.RootControl != null)
+                HookUiControlTree(ui.RootControl);
+            if (ui.StateRoot != null)
+                HookUiControlTree(ui.StateRoot);
+            if (ui.WindowRoot != null)
+                HookUiControlTree(ui.WindowRoot);
+            _uiCacheHooksInstalled = true;
+        }
+
         // ---- World rendering (minimal port of the desktop grid/entity pass) ----
         // The game renders the world through its viewport (ScalingViewport.Draw -> Viewport.Render).
         // That hook emits grid tiles + entity sprites as WebGL commands in the world handle's
@@ -742,6 +831,79 @@ namespace Robust.Client.Graphics.Clyde
                 }
 
                 _renderHandle ??= new WebRenderHandle(this);
+
+                if (UiCompositeEnabled)
+                {
+                    // UI compositing path (opt-in experiment). Render the LIVE world first (under the
+                    // cached chrome) — its cost is tracked by the world slot, NOT ui — then either
+                    // re-bake the chrome into the cache / blit it (the only time ui.Render runs).
+                    try
+                    {
+                        if (_mainClydeViewport is { } vp)
+                            RenderViewportWorld(vp);
+
+                        WebProf.Begin(WebProf.UiSlot);
+                        try
+                        {
+                            // Invalidate on real UI change signals only (see field docs): hierarchy /
+                            // visibility changes (popups, new windows — e.g. admin ahelps) and hover
+                            // TRANSITIONS. WASD movement changes neither → the cache survives it.
+                            InstallUiCacheHooks(ui);
+                            var hover = ui.CurrentlyHovered;
+                            if (hover != _uiCacheLastHover)
+                            {
+                                UiCacheDirty = true;
+                                _uiCacheLastHover = hover;
+                            }
+
+                            var needsRefresh = UiCacheDirty ||
+                                               _uiCacheFramesSinceRefresh >= UiCacheRefreshPeriod ||
+                                               _mainClydeViewport == null;
+                            if (needsRefresh)
+                            {
+                                // Drop any stale scissor state so the chrome build isn't clipped by a
+                                // leftover world/overlay clip (the SetScissor shortcut compares to
+                                // _scissor, so reset it to force a fresh emit on the first control).
+                                _scissor = null;
+                                WebGlBridge.CmdUiCacheBegin();
+                                _uiCacheCaptureMode = true;
+                                try
+                                {
+                                    ui.Render(_renderHandle); // chrome only (world suppressed)
+                                }
+                                finally
+                                {
+                                    _uiCacheCaptureMode = false;
+                                }
+                                WebGlBridge.CmdUiCacheEnd();
+                                _uiCacheFramesSinceRefresh = 0;
+                                UiCacheDirty = false;
+                                UiCacheRebuilds++;
+                            }
+                            else
+                            {
+                                WebGlBridge.CmdUiCacheBlit(); // reuse the baked chrome
+                                UiCacheHits++;
+                            }
+                            _uiCacheFramesSinceRefresh++;
+                        }
+                        finally
+                        {
+                            WebProf.End(WebProf.UiSlot);
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        if (!_uiErrorLogged)
+                        {
+                            _uiErrorLogged = true;
+                            System.Console.WriteLine($"[frame] UI compositing render error: {e}");
+                        }
+                    }
+                    _uiWarned = -1000;
+                    return true;
+                }
+
                 WebProf.Begin(WebProf.UiSlot);
                 // Batch the screen/UI textured quads into GPU-instance runs (see WebGlBridge
                 // CmdScreenTq). Pending runs are flushed at scissor changes, at the nested world
@@ -2439,7 +2601,18 @@ namespace Robust.Client.Graphics.Clyde
                 // (grids + entities) directly into the main canvas here; the UI drawn afterwards
                 // overlays on top. The render-target snapshot is a no-op in this port (the world is
                 // emitted straight to the frame, so we don't double-draw anything).
-                ClydeWebGL.Current?.RenderViewportWorld(this);
+                if (ClydeWebGL.Current is { } c)
+                {
+                    // Remember the live world viewport so the UI-compositing path (?uicache=1) can
+                    // render the world independently of the control tree on frames where the chrome
+                    // is served from its cache.
+                    c._mainClydeViewport = this;
+                    // While a chrome re-bake is running (UiComposite mode), the world is rendered
+                    // separately by TryRenderUI and must NOT be emitted into the chrome cache —
+                    // leave the viewport area transparent there.
+                    if (!c._uiCacheCaptureMode)
+                        c.RenderViewportWorld(this);
+                }
             }
 
             // Screen <-> world conversion mirrors the desktop Clyde viewport (Clyde.Viewport.cs).

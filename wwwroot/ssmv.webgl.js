@@ -340,6 +340,9 @@
             }
             // Light/blur FBOs are screen-sized: rebuild them at the new resolution.
             disposeLightResources();
+            // The UI-compositing cache is screen-sized and pixel-stale after a resize; drop it so
+            // the next chrome re-bake recreates it (and the engine forces that re-bake).
+            disposeUiCache();
         }
 
         if (notifyNet && window.DotNet) {
@@ -400,7 +403,9 @@
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, t.tex);
         gl.uniform1i(uTexLoc, 0);
-        if (litActive && lightReady) {
+        // While baking the UI-compositing cache the chrome must be UNSHADED (never multiplied by a
+        // world lightmap); uiCacheActive forces uLightOn=0 for the whole re-bake.
+        if ((litActive && lightReady) && !uiCacheActive) {
             gl.activeTexture(gl.TEXTURE1);
             gl.bindTexture(gl.TEXTURE_2D, lightTex);
             gl.uniform1i(uLightOnLoc, 1);
@@ -608,6 +613,144 @@
         if (!gl) return false;
         try { return ensureLightResources(); } catch (e) { return false; }
     }
+
+    // ---- UI compositing cache (opt-in) ----
+    // The static HUD chrome is rendered once into an offscreen texture and re-blitted each frame
+    // instead of re-drawing every control (which is the ~30 ms "ui" CPU cost when the client must
+    // redraw the whole immediate-mode control tree). The WORLD is rendered live separately and the
+    // cached chrome is blitted OVER it; the cache holds pre-multiplied pixels so the blit uses
+    // (ONE, ONE_MINUS_SRC_ALPHA). See ClydeWebGL.TryRenderUI / ?uicache=1. The cache is screen-sized
+    // and is disposed on resize (the chrome is then re-baked at the new size by the next refresh).
+    let uiCacheFbo = null, uiCacheTex = null, uiCacheReady = false;
+    let uiCacheVao = null, uiCacheVbo = null;
+    // True while a chrome re-bake is in progress: forces UNSHADED drawing so the baked chrome is
+    // never multiplied by a stale world lightmap, no matter what litActive says.
+    let uiCacheActive = false;
+
+    function ensureUiCache() {
+        if (!gl) return false;
+        if (uiCacheFbo) return uiCacheReady;
+        try {
+            uiCacheTex = gl.createTexture();
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, uiCacheTex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, canvas.width, canvas.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            uiCacheFbo = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, uiCacheFbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, uiCacheTex, 0);
+            const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.activeTexture(gl.TEXTURE0);
+            if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error("ui cache FBO incomplete (" + st + ")");
+            uiCacheReady = true;
+
+            // Full-screen blit VAO. The texProgram reads aColor (location 2, 4 floats) as a
+            // multiplier — omitting it multiplied the baked chrome by garbage (dark, colourless).
+            // Stride must match getTexVao: pos(8) + uv(8) + color(16) = 32.
+            uiCacheVao = gl.createVertexArray();
+            gl.bindVertexArray(uiCacheVao);
+            uiCacheVbo = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, uiCacheVbo);
+            gl.enableVertexAttribArray(0);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 32, 0);
+            gl.enableVertexAttribArray(1);
+            gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 32, 8);
+            gl.enableVertexAttribArray(2);
+            gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 16);
+            gl.bindVertexArray(null);
+        } catch (e) {
+            console.error("SSMVWebGL: ui cache FBO setup failed: " + e);
+            uiCacheReady = false;
+        }
+        return uiCacheReady;
+    }
+
+    function disposeUiCache() {
+        if (!gl) return;
+        try {
+            if (uiCacheFbo) gl.deleteFramebuffer(uiCacheFbo);
+            if (uiCacheTex) gl.deleteTexture(uiCacheTex);
+            if (uiCacheVao) gl.deleteVertexArray(uiCacheVao);
+            if (uiCacheVbo) gl.deleteBuffer(uiCacheVbo);
+        } catch (e) { /* ignore */ }
+        uiCacheFbo = null;
+        uiCacheTex = null;
+        uiCacheReady = false;
+        uiCacheVao = null;
+        uiCacheVbo = null;
+    }
+
+    // Begins a chrome re-bake: bind the cache FBO, clear it transparent, arm unlit drawing.
+    // The build MUST NOT inherit stale GL clip state — any leftover scissor from the world/overlay
+    // pass would clip the clear and the chrome draws (that produced dark uninitialized cache areas
+    // and UI missing from half the screen on some GPUs). Scissor and stencil are forced off; the UI
+    // controls re-enable scissor themselves via the scissor commands as they draw.
+    function uiCacheBegin() {
+        if (!ensureUiCache()) return;
+        flushBatch();
+        uiCacheActive = true;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, uiCacheFbo);
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.disable(gl.STENCIL_TEST);
+        gl.stencilMask(0xFF);
+        gl.disable(gl.BLEND);
+        gl.colorMask(true, true, true, true);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    }
+
+    // Ends a chrome re-bake: draw any queued chrome geometry INTO the cache FBO, then bind the main
+    // framebuffer and blit the (pre-multiplied) cache over it.
+    function uiCacheEnd() {
+        flushBatch(); // must stay bound to the cache FBO: the chrome commands drawn so far land here
+        uiCacheActive = false;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        uiCacheBlit();
+    }
+
+    // Blits the cached chrome over the current framebuffer (pre-multiplied source blending).
+    function uiCacheBlit() {
+        if (!uiCacheTex || !uiCacheReady) return;
+        flushBatch();
+        // A chrome re-bake may have left a scissor active; the blit must cover the whole screen.
+        const scissorWasOn = gl.isEnabled(gl.SCISSOR_TEST);
+        const stencilWasOn = gl.isEnabled(gl.STENCIL_TEST);
+        if (scissorWasOn) gl.disable(gl.SCISSOR_TEST);
+        if (stencilWasOn) gl.disable(gl.STENCIL_TEST);
+        gl.useProgram(texProgram);
+        gl.uniform2f(uScreenSizeLoc, canvas.width, canvas.height);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, uiCacheTex);
+        gl.uniform1i(uTexLoc, 0);
+        gl.uniform1i(uLightOnLoc, 0);
+        gl.bindVertexArray(uiCacheVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, uiCacheVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+            // pos(+uv+white color) — screen bottom samples texture bottom (v=0); top samples v=1.
+            -1, -1, 0, 0, 1, 1, 1, 1,  1, -1, 1, 0, 1, 1, 1, 1,  -1, 1, 0, 1, 1, 1, 1, 1,
+            -1, 1, 0, 1, 1, 1, 1, 1,   1, -1, 1, 0, 1, 1, 1, 1,   1, 1, 1, 1, 1, 1, 1, 1,
+        ]), gl.DYNAMIC_DRAW);
+        // Pre-multiplied source: the cache was composited onto a transparent FBO, so its RGB is
+        // already multiplied by alpha and must be added, not re-blended by SRC_ALPHA.
+        const blendWasOn = gl.isEnabled(gl.BLEND);
+        if (!blendWasOn) gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        if (!blendWasOn) gl.disable(gl.BLEND);
+        if (scissorWasOn) gl.enable(gl.SCISSOR_TEST);
+        if (stencilWasOn) gl.enable(gl.STENCIL_TEST);
+        statDrawCalls++;
+    }
+
 
     function getBlurVao() {
         if (!lazyBlurVao) {
@@ -1029,7 +1172,7 @@
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, t.tex);
         gl.uniform1i(uTexLoc, 0);
-        if (litActive && lightReady) {
+        if ((litActive && lightReady) && !uiCacheActive) {
             gl.activeTexture(gl.TEXTURE1);
             gl.bindTexture(gl.TEXTURE_2D, lightTex);
             gl.uniform1i(uLightOnLoc, 1);
@@ -1181,7 +1324,8 @@
 
     // ---- binary command parsing (batched) ----
     // Bytes per opcode (0 = no args); used to guarantee forward progress if a case throws.
-    const OP_ARGS_BYTES = [0, 16, 0, 32, 52, 84, 48, 16, 0, 12, 52, 0, 0, 0, 0, 0, 8];
+    // 17 (csb) is var-length; 18-20 (ui cache ops) carry no args.
+    const OP_ARGS_BYTES = [0, 16, 0, 32, 52, 84, 48, 16, 0, 12, 52, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0];
 
     // Per-frame diagnostic counters (exposed via getFrameStats for the perf harness).
     let statDrawCalls = 0, statBatched = 0, statOpaque = 0;
@@ -1442,6 +1586,15 @@
                         appendTexRunBulk(dv, p + 4, nQuads);
                         break;
                     }
+                    case 18: // "uicacb": begin chrome re-bake into the UI cache FBO
+                        uiCacheBegin();
+                        break;
+                    case 19: // "uicace": end chrome re-bake, blit the cache to the main framebuffer
+                        uiCacheEnd();
+                        break;
+                    case 20: // "uicabl": blit the cached chrome over the main framebuffer
+                        uiCacheBlit();
+                        break;
                     default:
                         console.warn("SSMVWebGL: unknown binary op " + op);
                         // Unknown op: skip its args blob based on the table so we never wedge the loop.

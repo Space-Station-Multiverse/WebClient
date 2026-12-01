@@ -61,6 +61,9 @@ public static partial class FrameDriver
         [JSInvokable]
         public static void OnKey(string key, bool repeat, bool alt, bool ctrl, bool shift, bool meta, bool up, int location = 0)
         {
+            // NOTE: keyboard input intentionally does NOT invalidate the UI-compositing cache —
+            // movement keys (WASD) would otherwise force a chrome re-bake every frame and defeat the
+            // cache. The cache is invalidated on UI-hierarchy/visibility/hover changes instead.
             var k = MapKey(key, location);
             if (k == Keyboard.Key.Unknown)
             {
@@ -131,6 +134,8 @@ public static partial class FrameDriver
         {
             WebGlBridge.SetScreenSize(width, height);
             ClydeWebGL.Current?.OnScreenResized(width, height);
+            // The UI-compositing cache is screen-sized; force a chrome re-bake at the new size.
+            Robust.Client.Graphics.Clyde.ClydeWebGL.UiCacheDirty = true;
         }
 
         /// <summary>From JS: the browser light FBO failed permanently; fall back to per-object tint.</summary>

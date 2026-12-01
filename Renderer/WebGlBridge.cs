@@ -44,6 +44,9 @@ namespace SSMV.WebClient.Renderer;
         private const byte OpTileDraw = 15;   // redraw the cached tile layer (0)
         private const byte OpFov = 16;        // FOV shadow overlay (2 floats: eye NDC x,y)
         private const byte OpCsb = 17;        // batched textured world quads (var-length: int32 nbytes + texId + quads)
+        private const byte OpUiCacheBegin = 18; // begin chrome re-bake into the UI cache FBO (0)
+        private const byte OpUiCacheEnd = 19;   // end chrome re-bake + blit cache to main FB (0)
+        private const byte OpUiCacheBlit = 20;  // blit cached chrome over the main FB (0)
 
         private static byte OpcodeFor(string op, int argCount)
         {
@@ -551,6 +554,29 @@ namespace SSMV.WebClient.Renderer;
         _wbCount++;
     }
 
+    /// <summary>Binds the browser-side UI-compositing cache FBO and clears it transparent, so the
+    /// subsequent chrome draw commands are baked into the cache instead of the main canvas.</summary>
+    public static void CmdUiCacheBegin()
+    {
+        Batch.WriteByte(OpUiCacheBegin);
+        _cmdCount++;
+    }
+
+    /// <summary>Ends a chrome re-bake: bind the main framebuffer and blit the baked cache over it.</summary>
+    public static void CmdUiCacheEnd()
+    {
+        Batch.WriteByte(OpUiCacheEnd);
+        _cmdCount++;
+    }
+
+    /// <summary>Blits the previously baked chrome cache over the main framebuffer (fast path used on
+    /// frames where the UI did not need a re-bake).</summary>
+    public static void CmdUiCacheBlit()
+    {
+        Batch.WriteByte(OpUiCacheBlit);
+        _cmdCount++;
+    }
+
     // Flush the per-frame batch to JS in bounded chunks (2 MiB each). A pathological frame can emit
     // tens of megabytes of commands (e.g. UI/tile mosaics); a single giant ToArray()->Uint8Array copy
     // was the residual OOM. Chunking bounds every allocation AND every JS interop copy. Sync interop
@@ -644,6 +670,9 @@ namespace SSMV.WebClient.Renderer;
             OpLightEnd => 0,
             OpTileDraw => 0,
             OpFov => 2 * 4,
+            OpUiCacheBegin => 0,
+            OpUiCacheEnd => 0,
+            OpUiCacheBlit => 0,
             _ => 0,
         };
     }

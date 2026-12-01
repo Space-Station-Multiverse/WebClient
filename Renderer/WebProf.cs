@@ -128,7 +128,9 @@ internal static class WebProf
         }
         sb.Append(" tiles=").Append(_tilesDrawn)
           .Append(" sprites=").Append(_spritesDrawn)
-          .Append(" overlays=").Append(_overlayDraws);
+          .Append(" overlays=").Append(_overlayDraws)
+          .Append(" uicacheHits=").Append(Robust.Client.Graphics.Clyde.ClydeWebGL.UiCacheHits)
+          .Append(" uicacheRebuilds=").Append(Robust.Client.Graphics.Clyde.ClydeWebGL.UiCacheRebuilds);
 
         // UI/glyph composition counters (see WebGlBridge / ClydeWebGL): how the UI budget is spent.
         sb.Append(" uiTexQuads=").Append(Robust.Client.Graphics.Clyde.ClydeWebGL.UiTexQuads)
@@ -180,6 +182,8 @@ internal static class WebProf
         Robust.Client.Graphics.Clyde.ClydeWebGL.UiSolidRects = 0;
         Robust.Client.Graphics.Clyde.ClydeWebGL.UiTris = 0;
         Robust.Client.Graphics.Clyde.ClydeWebGL.Resolves = 0;
+        Robust.Client.Graphics.Clyde.ClydeWebGL.UiCacheHits = 0;
+        Robust.Client.Graphics.Clyde.ClydeWebGL.UiCacheRebuilds = 0;
         WebGlBridge.GlyphCalls = 0;
         WebGlBridge.GlyphRasterMisses = 0;
         WebGlBridge.GlyphCacheClears = 0;

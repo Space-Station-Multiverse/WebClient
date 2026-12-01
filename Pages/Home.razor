@@ -294,12 +294,15 @@
                     //   ?nobatch=1     : disable world-quad batching (per-quad "tq" emit)
                     //   ?tilecache=1   : enable the opt-in static-tile GPU instance cache
                     //   ?notilecache=1 : ensure the tile cache is off (the default)
+                    //   ?uibatch=1     : enable the opt-in screen/UI quad batching experiment
                     if (Nav.Uri.Contains("nobatch=1"))
                         Renderer.WebGlBridge.WorldBatchingEnabled = false;
                     if (Nav.Uri.Contains("notilecache=1"))
                         Robust.Client.Graphics.Clyde.ClydeWebGL.TileCacheEnabled = false;
                     if (Nav.Uri.Contains("tilecache=1"))
                         Robust.Client.Graphics.Clyde.ClydeWebGL.TileCacheEnabled = true;
+                    if (Nav.Uri.Contains("uibatch=1"))
+                        Renderer.WebGlBridge.ScreenBatchingEnabled = true;
 
                     await SetStatus("installing world test scene (grid + tiles + sprite)...");
                     var count = GetQueryParam("worldtest") is { } wc && int.TryParse(wc, out var wcn) ? wcn : 2;

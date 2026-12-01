@@ -129,6 +129,16 @@ internal static class WebProf
         sb.Append(" tiles=").Append(_tilesDrawn)
           .Append(" sprites=").Append(_spritesDrawn)
           .Append(" overlays=").Append(_overlayDraws);
+
+        // UI/glyph composition counters (see WebGlBridge / ClydeWebGL): how the UI budget is spent.
+        sb.Append(" uiTexQuads=").Append(Robust.Client.Graphics.Clyde.ClydeWebGL.UiTexQuads)
+          .Append(" uiSolid=").Append(Robust.Client.Graphics.Clyde.ClydeWebGL.UiSolidRects)
+          .Append(" uiTris=").Append(Robust.Client.Graphics.Clyde.ClydeWebGL.UiTris)
+          .Append(" resolves=").Append(Robust.Client.Graphics.Clyde.ClydeWebGL.Resolves)
+          .Append(" glyphCalls=").Append(WebGlBridge.GlyphCalls)
+          .Append(" glyphRaster=").Append(WebGlBridge.GlyphRasterMisses)
+          .Append(" glyphClears=").Append(WebGlBridge.GlyphCacheClears);
+
         sb.Append(" (nested: render>world>lightemit; flush>js-exec; do NOT sum)");
         try
         {
@@ -138,10 +148,41 @@ internal static class WebProf
         {
         }
 
+        // Top process-cache-missed glyph keys: the (face,px,cp) still being rasterized -> root cause
+        // of the glyph cost if the raster cache is thrashing.
+        if (WebGlBridge.GlyphRasterMisses > 0)
+        {
+            try
+            {
+                var sb2 = new StringBuilder(128);
+                sb2.Append("[prof] glyph miss keys (face,px,cp):");
+                var count = 0;
+                foreach (var (k, v) in WebGlBridge.GlyphMissKeys)
+                {
+                    if (++count > 12)
+                        break;
+                    var faceTail = k.Face.Length <= 12 ? k.Face : k.Face[..12];
+                    sb2.Append(" (").Append(faceTail).Append(',').Append(k.Px).Append(',').Append((char)k.Cp).Append("):").Append(v);
+                }
+                System.Console.WriteLine(sb2.ToString());
+            }
+            catch
+            {
+            }
+        }
+
         Array.Clear(Acc);
         _frames = 0;
         _tilesDrawn = 0;
         _spritesDrawn = 0;
         _overlayDraws = 0;
+        Robust.Client.Graphics.Clyde.ClydeWebGL.UiTexQuads = 0;
+        Robust.Client.Graphics.Clyde.ClydeWebGL.UiSolidRects = 0;
+        Robust.Client.Graphics.Clyde.ClydeWebGL.UiTris = 0;
+        Robust.Client.Graphics.Clyde.ClydeWebGL.Resolves = 0;
+        WebGlBridge.GlyphCalls = 0;
+        WebGlBridge.GlyphRasterMisses = 0;
+        WebGlBridge.GlyphCacheClears = 0;
+        WebGlBridge.GlyphMissKeys.Clear();
     }
 }

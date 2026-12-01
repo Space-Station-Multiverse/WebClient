@@ -188,6 +188,8 @@ namespace SSMV.WebClient.Renderer;
         var wbVertsCount = _wbVertsCount;
         var wbTexId = _wbTexId;
         var wbCount = _wbCount;
+        var sVertsCount = _sVertsCount;
+        var sTexId = _sTexId;
         try
         {
             draw();
@@ -205,6 +207,10 @@ namespace SSMV.WebClient.Renderer;
                 _wbVertsCount = wbVertsCount;
             _wbTexId = wbTexId;
             _wbCount = wbCount;
+            // Same for the screen/UI batch: a nested render-target callback inside the UI pass can
+            // emit screen quads; discard them with the callback.
+            _sVertsCount = sVertsCount;
+            _sTexId = sTexId;
         }
     }
 
@@ -384,19 +390,114 @@ namespace SSMV.WebClient.Renderer;
             return;
         }
 
+        WriteCsbRun(_wbTexId, _wbVerts.AsSpan(0, _wbVertsCount));
+        _wbVertsCount = 0;
+        _wbTexId = 0;
+    }
+
+    /// <summary>Writes one "csb" batched-textured-quad command for a texture run directly into the
+    /// frame batch: opcode + int32 byteCount + texId + the interleaved per-quad payload. Shared by
+    /// the world pass and the screen/UI pass (both use the same GPU-instance run mechanism).</summary>
+    private static void WriteCsbRun(int texId, ReadOnlySpan<float> verts)
+    {
         Batch.WriteByte(OpCsb);
         Span<byte> lenbuf = stackalloc byte[4];
-        var nbytes = checked((_wbVertsCount + 1) * 4); // +1 for the texId float
+        var nbytes = checked((verts.Length + 1) * 4); // +1 for the texId float
         BinaryPrimitives.WriteInt32LittleEndian(lenbuf, nbytes);
         Batch.Write(lenbuf);
         Span<byte> tmp = stackalloc byte[4];
-        BinaryPrimitives.WriteSingleLittleEndian(tmp, _wbTexId);
+        BinaryPrimitives.WriteSingleLittleEndian(tmp, texId);
         Batch.Write(tmp);
-        Batch.Write(MemoryMarshal.AsBytes(_wbVerts.AsSpan(0, _wbVertsCount)));
+        Batch.Write(MemoryMarshal.AsBytes(verts));
         _cmdCount++;
+    }
 
-        _wbVertsCount = 0;
-        _wbTexId = 0;
+    // ---- batched screen/UI texture quads ----
+    // The UI/HUD pass emits textured quads (styleboxes, icons, glyph textures) every frame. The
+    // world pass batching above cuts per-quad commands for the world; the screen pass does the same
+    // for UI quads. It uses the SAME "csb" opcode and the SAME JS tex-run machinery, so no JS change
+    // is needed — the C# side just flushes contiguous same-texture runs of UI quads at safe stream
+    // boundaries (texture change, scissor change, the nested world pass start, and the end of the UI
+    // pass). Because the UI is outside the light span, these runs draw unlit exactly as the per-quad
+    // UI quads do today.
+    private static bool _sActive;
+    private static int _sTexId;
+    private static float[] _sVerts = new float[1 << 14];
+    private static int _sVertsCount;
+
+    /// <summary>Runtime A/B switch for the screen/UI quad batching (?uibatch=1). OFF by default:
+    /// instrumenting the UI pass showed the per-quad EMIT is only ~1 ms of the ~30 ms UI slot — the
+    /// bottleneck is the engine's per-frame control drawing (transforms, texture resolves, text
+    /// layout), which batching does not touch. The batched path is kept as an opt-in experiment
+    /// (it also removes per-quad JS array allocations); enable to A/B it on real hardware.
+    /// The world pass batching (CmdWorldTq) is independent and remains ON.</summary>
+    public static bool ScreenBatchingEnabled { get; set; } = false;
+
+    /// <summary>Starts accumulating screen/UI texture quads for this frame's UI pass. Idempotent.</summary>
+    public static void BeginScreenBatch()
+    {
+        FlushScreenBatch();
+        _sActive = true;
+    }
+
+    /// <summary>Flushes the current screen texture run as one batched command. Must be called before
+    /// ANY stream-state change that must precede the pending quads (scissor, the nested world pass,
+    /// a solid draw) and before ending the UI pass.</summary>
+    public static void FlushScreenBatch()
+    {
+        if (!_sActive || _sTexId == 0 || _sVertsCount == 0)
+        {
+            _sVertsCount = 0;
+            _sTexId = 0;
+            return;
+        }
+
+        WriteCsbRun(_sTexId, _sVerts.AsSpan(0, _sVertsCount));
+        _sVertsCount = 0;
+        _sTexId = 0;
+    }
+
+    /// <summary>Flushes + deactivates screen batching (end of the UI pass).</summary>
+    public static void EndScreenBatch()
+    {
+        FlushScreenBatch();
+        _sActive = false;
+    }
+
+    /// <summary>Accumulates a screen/UI textured quad into the current run. Falls through to the
+    /// per-quad <see cref="CmdTq"/> when screen batching is inactive or disabled (?nouibatch=1).</summary>
+    internal static void CmdScreenTq(
+        int texId,
+        float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
+        float u0, float v0, float u1, float v1, float u2, float v2, float u3, float v3,
+        float r, float g, float b, float a)
+    {
+        if (!_sActive || !ScreenBatchingEnabled)
+        {
+            CmdTq(texId, x0, y0, x1, y1, x2, y2, x3, y3,
+                u0, v0, u1, v1, u2, v2, u3, v3, r, g, b, a);
+            return;
+        }
+
+        if (_sTexId != 0 && _sTexId != texId)
+            FlushScreenBatch();
+
+        if (_sVertsCount + 20 > _sVerts.Length)
+            Array.Resize(ref _sVerts, Math.Max(_sVerts.Length * 2, _sVertsCount + 20));
+
+        _sTexId = texId;
+        var v = _sVerts;
+        var o = _sVertsCount;
+        v[o] = x0; v[o + 1] = y0;
+        v[o + 2] = x1; v[o + 3] = y1;
+        v[o + 4] = x2; v[o + 5] = y2;
+        v[o + 6] = x3; v[o + 7] = y3;
+        v[o + 8] = u0; v[o + 9] = v0;
+        v[o + 10] = u1; v[o + 11] = v1;
+        v[o + 12] = u2; v[o + 13] = v2;
+        v[o + 14] = u3; v[o + 15] = v3;
+        v[o + 16] = r; v[o + 17] = g; v[o + 18] = b; v[o + 19] = a;
+        _sVertsCount = o + 20;
     }
 
     /// <summary>Flushes + deactivates world batching. Must be called when the world pass ends so the
@@ -419,7 +520,11 @@ namespace SSMV.WebClient.Renderer;
     {
         if (!_wbActive || !WorldBatchingEnabled)
         {
-            CmdTq(texId, x0, y0, x1, y1, x2, y2, x3, y3,
+            // Not inside the world pass: this is either outside a batch entirely (renderTest etc.)
+            // or a UI/sprite-view quad drawn via the world handle (item icons in the HUD). Route it
+            // to the screen/UI batch when that is open so HUD icons are batched too; otherwise it
+            // falls through to the per-quad emit.
+            CmdScreenTq(texId, x0, y0, x1, y1, x2, y2, x3, y3,
                 u0, v0, u1, v1, u2, v2, u3, v3, r, g, b, a);
             return;
         }
@@ -636,12 +741,25 @@ namespace SSMV.WebClient.Renderer;
         foreach (var r in text.EnumerateRunes()) { cp = r.Value; break; }
         var key = (faceName, px, cp);
 
+        GlyphCalls++;
+
         // Process-wide raster cache: a glyph's pixels depend only on (face, px, codepoint), so a
         // canvas rasterization is only ever needed once (the old per-font-instance cache + Clear()
         // on overflow re-rasterized every glyph whenever instances/sizes churned — measured ~270 ms
         // of canvas fillText/getImageData/base64 PER FRAME in the UI render pass).
-        if (_glyphRasterCache.TryGetValue(key, out var cached))
-            return cached;
+        if (_glyphRasterCache.TryGetValue(key, out var hit))
+        {
+            // Refresh the LRU stamp on every use (cheap; keeps hot glyphs from being evicted).
+            _glyphRasterCache[key] = (hit.Glyph, ++_glyphCacheStamp);
+            return hit.Glyph;
+        }
+
+        GlyphRasterMisses++;
+        if (GlyphMissKeys.Count < GlyphMissKeyCap)
+        {
+            GlyphMissKeys.TryGetValue(key, out var c);
+            GlyphMissKeys[key] = c + 1;
+        }
 
         WebProf.Begin(WebProf.GlyphSlot);
         var packed = DecodeBase64(sync.Invoke<string>("SSMVWebGL.rasterGlyph", faceName, text, Math.Clamp(px, 1, 512)));
@@ -650,8 +768,11 @@ namespace SSMV.WebClient.Renderer;
         if (glyph is { Rgba.Length: > 0 })
         {
             if (_glyphRasterCache.Count >= MaxGlyphRasterCache)
-                _glyphRasterCache.Clear();
-            _glyphRasterCache[key] = glyph.Value;
+            {
+                EvictOldestGlyphRasters(MaxGlyphRasterCache / 2);
+                GlyphCacheClears++;
+            }
+            _glyphRasterCache[key] = (glyph.Value, ++_glyphCacheStamp);
         }
 
         return glyph;
@@ -674,8 +795,46 @@ namespace SSMV.WebClient.Renderer;
     // are immutable; the struct shares the byte[] so hits are cheap). Prevents re-rasterizing the
     // same glyph every frame (mouse over UI / layout / camera roam re-queries per-font-instance
     // caches that churn).
-    private static readonly Dictionary<(string Face, int Px, int CodePoint), RasterGlyph> _glyphRasterCache = new();
-    private const int MaxGlyphRasterCache = 4096;
+    // The value carries a last-use stamp so overflow evicts the OLDEST ~25% instead of the previous
+    // wholesale Clear() — a full clear at the cap re-rasterized every hot glyph (measured ~6 ms/frame
+    // thrash in busy UI sessions with > MaxGlyphRasterCache distinct glyphs).
+    private static readonly Dictionary<(string Face, int Px, int CodePoint), (RasterGlyph Glyph, long Stamp)> _glyphRasterCache = new();
+    private const int MaxGlyphRasterCache = 8192;
+    private static long _glyphCacheStamp;
+
+    private static void EvictOldestGlyphRasters(int target)
+    {
+        // Remove the least-recently-used entries until only `target` remain (O(n^2)-ish, but only on
+        // cache overflow, which is rare with the raised cap).
+        while (_glyphRasterCache.Count > target)
+        {
+            var oldestKey = default((string, int, int));
+            var oldestStamp = long.MaxValue;
+            var found = false;
+            foreach (var (k, v) in _glyphRasterCache)
+            {
+                if (v.Stamp < oldestStamp)
+                {
+                    oldestStamp = v.Stamp;
+                    oldestKey = k;
+                    found = true;
+                }
+            }
+
+            if (!found)
+                break;
+            _glyphRasterCache.Remove(oldestKey);
+        }
+    }
+
+    // ---- glyph + UI diagnostics (counters reset + logged by WebProf.LogIfDue) ----
+    // These let us see WHY the UI pass costs what it does: how many glyph rasterizations are still
+    // happening per frame (cache misses / clears) and how many per-quad UI commands are emitted.
+    public static int GlyphCalls;
+    public static int GlyphRasterMisses;   // process-cache misses = actual canvas rasterizations
+    public static int GlyphCacheClears;    // process-cache Clear()s on overflow (raster-thrash marker)
+    public static readonly Dictionary<(string Face, int Px, int Cp), int> GlyphMissKeys = new();
+    private const int GlyphMissKeyCap = 16;
 
     internal readonly struct RasterGlyph
     {

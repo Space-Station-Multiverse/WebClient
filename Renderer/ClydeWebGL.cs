@@ -64,6 +64,12 @@ namespace Robust.Client.Graphics.Clyde
         /// <summary>Current accumulated UI/model transform (set by the screen drawing handle).</summary>
         private Matrix3x2 _uiTransform = Matrix3x2.Identity;
 
+        // ---- UI-pass diagnostics (reset + logged by WebProf.LogIfDue) ----
+        public static int UiTexQuads;
+        public static int UiSolidRects;
+        public static int UiTris;
+        public static int Resolves;
+
         internal Matrix3x2 UiTransform => _uiTransform;
         internal UIBox2i? Scissor => _scissor;
 
@@ -203,6 +209,7 @@ namespace Robust.Client.Graphics.Clyde
         {
             UIBox2 sub = subRegion ?? UIBox2.FromDimensions(0, 0, texture.Width, texture.Height);
             u0 = v0 = u1 = v1 = 0f;
+            Resolves++;
 
             if (texture is AtlasTexture at)
             {
@@ -254,6 +261,10 @@ namespace Robust.Client.Graphics.Clyde
                 return;
 
             _scissor = scissorBox;
+            // Any pending batched screen texture run must draw before the clip region changes
+            // (scissor is a stream-state change; pending quads would otherwise be drawn clipped to
+            // the NEW region). Flush it first.
+            SSMV.WebClient.Renderer.WebGlBridge.FlushScreenBatch();
             if (scissorBox is { } s)
             {
                 WebGlBridge.Cmd("scissor", s.Left, s.Top, s.Width, s.Height);
@@ -271,6 +282,11 @@ namespace Robust.Client.Graphics.Clyde
 
         internal void EmitScreenRect(Vector2 a, Vector2 b, Vector2 c, Vector2 d, Color color)
         {
+            UiSolidRects++;
+            // A solid quad must land in the stream between textured runs; flush any pending screen
+            // texture batch first so it draws before this solid (order-preserving, see WebGlBridge
+            // screen batching).
+            SSMV.WebClient.Renderer.WebGlBridge.FlushScreenBatch();
             WebGlBridge.CmdRq(
                 Px(a.X), Py(a.Y), Px(b.X), Py(b.Y), Px(c.X), Py(c.Y), Px(d.X), Py(d.Y),
                 color.R, color.G, color.B, color.A);
@@ -280,8 +296,10 @@ namespace Robust.Client.Graphics.Clyde
             int texId, Color color)
         {
             // UI screen textures (glyphs, logos) keep the existing V convention which has been
-            // verified upright; only the world pass (sprites/tiles) changed.
-            WebGlBridge.CmdTq(texId,
+            // verified upright. Batched into the current screen/UI texture run when the UI pass is
+            // accumulating (see WebGlBridge CmdScreenTq); falls through to per-quad emit outside it.
+            UiTexQuads++;
+            WebGlBridge.CmdScreenTq(texId,
                 Px(a.X), Py(a.Y), Px(b.X), Py(b.Y), Px(c.X), Py(c.Y), Px(d.X), Py(d.Y),
                 u0, 1f - v0, u1, 1f - v0, u0, 1f - v1, u1, 1f - v1,
                 color.R, color.G, color.B, color.A);
@@ -289,6 +307,7 @@ namespace Robust.Client.Graphics.Clyde
 
         internal void EmitScreenTri(int texId, Vector2 a, Vector2 b, Vector2 c, Vector2 uvA, Vector2 uvB, Vector2 uvC, Color color)
         {
+            UiTris++;
             WebGlBridge.CmdTq(texId,
                 Px(a.X), Py(a.Y), Px(b.X), Py(b.Y), Px(c.X), Py(c.Y), Px(c.X), Py(c.Y),
                 uvA.X, 1f - uvA.Y, uvB.X, 1f - uvB.Y, uvC.X, 1f - uvC.Y, uvC.X, 1f - uvC.Y,
@@ -724,7 +743,19 @@ namespace Robust.Client.Graphics.Clyde
 
                 _renderHandle ??= new WebRenderHandle(this);
                 WebProf.Begin(WebProf.UiSlot);
-                ui.Render(_renderHandle);
+                // Batch the screen/UI textured quads into GPU-instance runs (see WebGlBridge
+                // CmdScreenTq). Pending runs are flushed at scissor changes, at the nested world
+                // pass start, before solids, and at the end of the UI pass — so stream order and
+                // scissor clipping are identical to the per-quad path.
+                SSMV.WebClient.Renderer.WebGlBridge.BeginScreenBatch();
+                try
+                {
+                    ui.Render(_renderHandle);
+                }
+                finally
+                {
+                    SSMV.WebClient.Renderer.WebGlBridge.EndScreenBatch();
+                }
                 WebProf.End(WebProf.UiSlot);
                 _uiWarned = -1000;
                 return true;
@@ -1156,6 +1187,12 @@ namespace Robust.Client.Graphics.Clyde
             var litArmed = false;
             try
             {
+                // Any UI texture quads emitted BEFORE this viewport rendered must draw BEFORE the
+                // world (they sit behind the game view in the engine's control tree). Flush the
+                // screen/UI batch at the very start of the world pass — before the light span is
+                // armed — so those quads are emitted before the world's light commands and remain
+                // unlit (as a pre-world HUD/menu layer, not the lit viewport world).
+                SSMV.WebClient.Renderer.WebGlBridge.FlushScreenBatch();
                 WorldHandle.SetBaseTransform(_worldToPixel);
                 WorldHandle.SetTransform(Matrix3x2.Identity);
                 WebProf.Begin(WebProf.WorldSlot);

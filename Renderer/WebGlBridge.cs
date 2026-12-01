@@ -161,6 +161,15 @@ namespace SSMV.WebClient.Renderer;
             {
                 LightingSupported = false;
             }
+
+            try
+            {
+                await EnsureZeroCopyAsync();
+            }
+            catch
+            {
+                // keep the byte[] fallback path
+            }
         }
 
         return ok;
@@ -651,8 +660,10 @@ namespace SSMV.WebClient.Renderer;
     {
         // Drain game-transport outbound frames on the main thread before drawing (the Lidgren
         // network thread only enqueues them).
+        var flushSw = System.Diagnostics.Stopwatch.StartNew();
         if (_js != null)
             WebSocketTransport.FlushPendingOutbound();
+        var drainMs = flushSw.Elapsed.TotalMilliseconds;
 
         if (_js == null || Batch.Length == 0)
             return Task.CompletedTask;
@@ -660,6 +671,21 @@ namespace SSMV.WebClient.Renderer;
         var length = (int)Batch.Length;
         var buf = Batch.GetBuffer();
         Batch.SetLength(0);
+
+        // Zero-copy fast path: copy the batch into the pinned wasm-heap buffer (a native memcpy, no
+        // JS marshalling) and hand JS the (address,length) so it reads the bytes directly from the
+        // shared heap. Falls back to the chunked byte[] path below when unavailable or oversized.
+        if (_zeroCopyReady && !ZeroCopyForcedOff && length <= DirectBufCapacity)
+        {
+            var copySw = System.Diagnostics.Stopwatch.StartNew();
+            Buffer.BlockCopy(buf, 0, _directBuf, 0, length);
+            var copyMs = copySw.Elapsed.TotalMilliseconds;
+            var dispatchSw = System.Diagnostics.Stopwatch.StartNew();
+            InvokeExecDirect(unchecked((int)_directBufAddr), length);
+            var dispatchMs = dispatchSw.Elapsed.TotalMilliseconds;
+            LogFlushDiag(drainMs, copyMs, dispatchMs, length);
+            return Task.CompletedTask;
+        }
 
         // Diagnostic: unusually large per-frame batches are a memory-signal worth tracking.
         if (length > (1 << 20) && Environment.TickCount64 - _lastBigBatchLogMs > 3000)
@@ -755,6 +781,104 @@ namespace SSMV.WebClient.Renderer;
         }
 
         return CommandArgBytes(op);
+    }
+
+    // ---- zero-copy interop channel ----
+    // The per-frame binary command stream is written into a permanently PINNED array in the
+    // mono-wasm heap. With wasm threads enabled that heap is backed by a SharedArrayBuffer, so JS
+    // reads the bytes DIRECTLY via Module.HEAP8 (see ssmv.webgl.js execMemory) — no per-frame
+    // IJSInterop byte[] marshalling copy (the dominant "flush" cost: flush - js-exec was 10-20 ms).
+    // Pass only (address, length) across the interop boundary (cheap ints). A one-time self-test
+    // (probeHeap) confirms the managed pointer corresponds to a Module.HEAP8 offset; on failure the
+    // old byte[] path stays in force (safe fallback). Forced off with ?interopcopy=1 for A/B.
+    private const int DirectBufCapacity = 8 << 20;                // 8 MiB — comfortably above FlushChunkBytes
+    private static readonly byte[] _directBuf = GC.AllocateArray<byte>(DirectBufCapacity, pinned: true);
+    private static readonly nint _directBufAddr = Marshal.UnsafeAddrOfPinnedArrayElement(_directBuf, 0);
+    private static int _directBufAddrBias;   // session calibration: (real Module.HEAP8 offset) - (Marshal addr)
+    private static bool _zeroCopyReady;
+    private static bool _zeroCopyTested;
+    public static bool ZeroCopyForcedOff;
+
+    // Diagnostic (periodic log): where the per-frame "flush" time goes — how much is the game
+    // transport drain, the (now memcpy) copy, and the JS dispatch/execution.
+    private static long _lastFlushDiagMs;
+    private static readonly object _flushDiagSync = new();
+    private static void LogFlushDiag(double drainMs, double copyMs, double dispatchMs, int bytes)
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastFlushDiagMs < 3000)
+            return;
+        _lastFlushDiagMs = now;
+        lock (_flushDiagSync)
+        {
+            System.Console.WriteLine($"[webgl] flushDiag drain={drainMs:F2}ms copyZero={copyMs:F3}ms dispatch+exec={dispatchMs:F2}ms bytes={bytes}");
+        }
+    }
+
+    /// <summary>Self-tests the zero-copy channel (writes a sentinel; JS must read it at the same
+    /// offset). Called once after JS init; on success logs a marker so perf runs can confirm the
+    /// path is active. Never throws — failures keep the old byte[] path.</summary>
+    public static async Task EnsureZeroCopyAsync()
+    {
+        if (_js == null || _zeroCopyTested)
+            return;
+        _zeroCopyTested = true;
+        try
+        {
+            const uint sentinel = 0xFEEDFACE;
+            // Write the sentinel into the first words of the pinned buffer (used regions only).
+            BinaryPrimitives.WriteUInt32LittleEndian(_directBuf.AsSpan(0, 4), sentinel);
+            var addr = (int)(long)_directBufAddr;
+
+            long read;
+            if (_js is IJSInProcessRuntime sync)
+                read = sync.Invoke<long>("SSMVWebGL.readHeap", addr);
+            else
+                read = await _js.InvokeAsync<long>("SSMVWebGL.readHeap", addr);
+            var readU = (uint)read;
+
+            // If the pinned-array address is NOT directly a Module.HEAP8 offset, scan the heap for
+            // the sentinel to find the real offset and calibrate a session bias. The scan is 4-byte
+            // stepped with early exit; the pinned buffer is allocated during static init, so it lives
+            // at a low managed-heap address and is found quickly.
+            int bias = 0;
+            if (readU != sentinel)
+            {
+                int found;
+                if (_js is IJSInProcessRuntime sync2)
+                    found = sync2.Invoke<int>("SSMVWebGL.findSentinel", unchecked((int)sentinel), 128 << 20);
+                else
+                    found = await _js.InvokeAsync<int>("SSMVWebGL.findSentinel", unchecked((int)sentinel), 128 << 20);
+                if (found > 0)
+                    bias = found - addr;
+            }
+
+            if (readU == sentinel || bias != 0)
+            {
+                _directBufAddrBias = bias;
+                _zeroCopyReady = true;
+                System.Console.WriteLine($"[webgl] zero-copy interop {(ZeroCopyForcedOff ? "forced OFF (A/B)" : "ENABLED")}: addr=0x{(long)_directBufAddr:x} read=0x{readU:x8} bias={bias}");
+            }
+            else
+            {
+                _zeroCopyReady = false;
+                System.Console.WriteLine($"[webgl] zero-copy interop self-test FAILED addr=0x{(long)_directBufAddr:x} read=0x{readU:x8} -> byte[] path");
+            }
+        }
+        catch (Exception e)
+        {
+            _zeroCopyReady = false;
+            System.Console.WriteLine($"[webgl] zero-copy interop self-test error -> byte[] path: {e.GetType().Name}: {e.Message}");
+        }
+    }
+
+    private static void InvokeExecDirect(int addr, int length)
+    {
+        var realAddr = addr + _directBufAddrBias;
+        if (_js is IJSInProcessRuntime sync)
+            sync.InvokeVoid("SSMVWebGL.execMemory", realAddr, length);
+        else
+            _ = _js.InvokeVoidAsync("SSMVWebGL.execMemory", realAddr, length).AsTask();
     }
 
     private static void InvokeExec(byte[] cmd)

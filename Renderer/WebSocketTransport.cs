@@ -47,13 +47,29 @@ public static partial class WebSocketTransport
             PendingOutbound.Clear();
         }
 
-        foreach (var frame in batch)
+        // Concatenate ALL pending frames into ONE length-prefixed buffer and send via ONE interop
+        // call (SSMVWebGL.wsSendBytesBatch splits it back into individual WebSocket messages, so the
+        // wire format is unchanged). The previous code made a full IJSInterop dispatch + byte[]
+        // marshalling PER frame — during a game-state flood that was the dominant "drain" cost
+        // (measured up to ~34 ms/frame on the render thread). One call removes the per-frame
+        // dispatch overhead.
+        var total = 0;
+        for (var i = 0; i < batch.Length; i++)
+            total += 4 + batch[i].Length;
+        var concat = new byte[total];
+        var off = 0;
+        for (var i = 0; i < batch.Length; i++)
         {
-            if (WebGlBridge.JsRuntime is IJSInProcessRuntime sync)
-                sync.InvokeVoid("SSMVWebGL.wsSendBytes", frame);
-            else
-                _ = WebGlBridge.JsRuntime.InvokeVoidAsync("SSMVWebGL.wsSendBytes", frame);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(concat.AsSpan(off, 4), batch[i].Length);
+            off += 4;
+            Buffer.BlockCopy(batch[i], 0, concat, off, batch[i].Length);
+            off += batch[i].Length;
         }
+
+        if (WebGlBridge.JsRuntime is IJSInProcessRuntime sync)
+            sync.InvokeVoid("SSMVWebGL.wsSendBytesBatch", concat);
+        else
+            _ = WebGlBridge.JsRuntime.InvokeVoidAsync("SSMVWebGL.wsSendBytesBatch", concat).AsTask();
     }
 
     /// <summary>

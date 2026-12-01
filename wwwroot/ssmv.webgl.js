@@ -1619,6 +1619,75 @@
         if (exD > profAcc.execMax) profAcc.execMax = exD;
     }
 
+    // ---- zero-copy interop channel ----
+    // The C# renderer writes its command stream into a pinned array in the mono-wasm heap; when wasm
+    // threads are enabled that heap is backed by a SharedArrayBuffer, so JS can read it directly via
+    // the emscripten Module.HEAP8 view — no per-frame byte[] marshalling copy (the dominant "flush"
+    // cost). execBinary only reads {buffer,byteOffset,byteLength}, so we feed it a view over the
+    // wasm heap. The module/buffer must be re-fetched on every call because wasm memory can grow,
+    // and the emscripten module is reached through getDotnetRuntime(0).Module (NOT a global Module).
+    function heap8Array() {
+        try {
+            const rt = getDotnetRuntime(0);
+            const mod = rt && rt.Module;
+            return (mod && mod.HEAP8) ? mod.HEAP8 : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function execMemory(addr, length) {
+        if (!gl || !length) return false;
+        const h = heap8Array();
+        if (!h) return false;
+        try {
+            const b = h.buffer;
+            if (addr + length > b.byteLength) {
+                console.error("SSMVWebGL: execMemory out of range addr=" + addr + " len=" + length + " heaplen=" + b.byteLength);
+                return false;
+            }
+            execBinary({ buffer: b, byteOffset: addr, byteLength: length });
+            return true;
+        } catch (e) {
+            console.error("SSMVWebGL: execMemory failed: " + e);
+            return false;
+        }
+    }
+
+    // Reads a uint32 at the given heap offset (for the address-calibration self-test); returns the
+    // numeric value or -1 if the heap/module is unreachable.
+    function readHeap(addr) {
+        const h = heap8Array();
+        if (!h) return -1;
+        try {
+            const b = h.buffer;
+            if (addr + 4 > b.byteLength) return -2;
+            return new DataView(b, addr, 4).getUint32(0, true);
+        } catch (e) {
+            return -3;
+        }
+    }
+
+    // Scans the wasm heap (bounded, 4-byte steps, early exit) for the sentinel the C# side wrote,
+    // returning the real byte offset (or a negative error code). Used ONCE at boot to calibrate the
+    // C# pinned-array address -> Module.HEAP8 offset delta when the direct read does not match.
+    function findSentinel(expected, cap) {
+        const h = heap8Array();
+        if (!h) return -3;
+        try {
+            const b = h.buffer;
+            const limit = Math.min(cap || (128 << 20), b.byteLength - 4);
+            const dv = new DataView(b);
+            expected = expected >>> 0;
+            for (let off = 0; off <= limit; off += 4) {
+                if ((dv.getUint32(off, true) >>> 0) === expected) return off;
+            }
+            return -2;
+        } catch (e) {
+            return -1;
+        }
+    }
+
     function beginTexRun(id) {
         if (batchKind === "tex" && batchTexId === id) return;
         flushBatch();
@@ -1984,14 +2053,48 @@
 
     function flushWsQueue() {
         if (!wsOpen) return;
-        for (const b of wsQueue) wsSock.send(b);
+        for (const b of wsQueue) {
+            if (b && b.__batch) splitSendBatch(b.data);
+            else wsSock.send(b);
+        }
         wsQueue.length = 0;
+    }
+
+    // Splits a length-prefixed concatenation of frames into individual WebSocket sends.
+    function splitSendBatch(data) {
+        const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        let off = 0;
+        const n = data.byteLength;
+        while (off + 4 <= n) {
+            const len = dv.getInt32(off, true);
+            off += 4;
+            if (len < 0 || off + len > n) break;
+            wsSock.send(data.subarray(off, off + len));
+            off += len;
+        }
     }
 
     function wsSendBytes(bytes) {
         wsLastSend = performance.now();
         if (!wsSock || !wsOpen) { wsQueue.push(bytes); return true; }
         try { wsSock.send(bytes); return true; } catch (e) { console.error("SSMVWebGL: wsSend failed", e); return false; }
+    }
+
+    // Sends MULTIPLE game datagrams from ONE interop call. `data` is a length-prefixed concatenation
+    // of frames ([int32 LE n][n bytes] ...); each frame is sent as its own WebSocket message (the
+    // wire format is unchanged). The previous per-frame wsSendBytes cost one full JSInterop dispatch
+    // + byte[] marshalling PER datagram — during floods that was the dominant "drain" cost (measured
+    // up to ~34ms/frame). Batching to one call removes the per-frame dispatch overhead.
+    function wsSendBytesBatch(data) {
+        wsLastSend = performance.now();
+        if (!wsSock || !wsOpen) { wsQueue.push({ __batch: true, data: data }); return true; }
+        try {
+            splitSendBatch(data);
+            return true;
+        } catch (e) {
+            console.error("SSMVWebGL: wsSendBytesBatch failed", e);
+            return false;
+        }
     }
 
     function wsSendB64(b64) {
@@ -2031,6 +2134,9 @@
         getScreenSize: function () { return [canvas ? canvas.width : 1280, canvas ? canvas.height : 720]; },
         exec: execBinary,
         execBinary: execBinary,
+        execMemory: execMemory,
+        readHeap: readHeap,
+        findSentinel: findSentinel,
         startLoop: startLoop,
         stop: stop,
         resume: resume,
@@ -2043,6 +2149,7 @@
         wsConnect: wsConnect,
         wsSendB64: wsSendB64,
         wsSendBytes: wsSendBytes,
+        wsSendBytesBatch: wsSendBytesBatch,
         wsClose: wsClose,
         lightingSupported: lightingSupported,
         // Diagnostic: per-frame batching/draw statistics (last finished batch of the stream).

@@ -297,6 +297,8 @@
             //                    force-refreshed every ?entcacheperiod=N frames (default 15)            
             if (Nav.Uri.Contains("nobatch=1"))
                 Renderer.WebGlBridge.WorldBatchingEnabled = false;
+            if (Nav.Uri.Contains("interopcopy=1"))
+                Renderer.WebGlBridge.ZeroCopyForcedOff = true;
             if (Nav.Uri.Contains("notilecache=1"))
                 Robust.Client.Graphics.Clyde.ClydeWebGL.TileCacheEnabled = false;
             if (Nav.Uri.Contains("tilecache=1"))

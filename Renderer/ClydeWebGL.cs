@@ -1346,6 +1346,14 @@ namespace Robust.Client.Graphics.Clyde
                 _worldToPixel = worldToLocal * Matrix3x2.CreateScale(canvasScale.X, canvasScale.Y);
             }
 
+            // The entity replay cache stores NDC quads that are only valid for this exact projection;
+            // bump the version ONLY when the projection actually changed (camera movement, eye
+            // rotation, viewport resize) — it is recomputed every frame even when static, so an
+            // unconditional bump would invalidate the cache every frame and disable replay entirely.
+            if (!SameMatrix(_lastWorldToPixel, _worldToPixel))
+                _worldToPixelVersion++;
+            _lastWorldToPixel = _worldToPixel;
+
             var litArmed = false;
             try
             {
@@ -1919,7 +1927,32 @@ namespace Robust.Client.Graphics.Clyde
         // them (the engine sorts sprites by DrawDepth -> RenderOrder -> screen-Y -> Uid in
         // Clyde.Sprite.GetSprites; drawing in query order puts items/mobs in arbitrary z, which made
         // in-world objects render as if "behind" other things).
-        private readonly List<(EntityUid Uid, SpriteComponent Sprite, TransformComponent Xform, System.Numerics.Vector2 Pos, float ScreenTop)> _worldSprites = new();
+        private readonly List<(EntityUid Uid, SpriteComponent Sprite, TransformComponent Xform, System.Numerics.Vector2 Pos, Angle Rot, float ScreenTop)> _worldSprites = new();
+
+        // ---- entity replay cache ("entity fast path", opt-in ?entcache=1) ----
+        // For sprites the engine flags as INERT (no animated layer -> their render output is a pure
+        // function of (world pos, world rot, camera)), the exact NDC quad emitted by RenderSprite is
+        // captured once. While the emitter's position/rotation and the camera projection are
+        // unchanged, the quad is REPLAYED directly into the world batch — skipping the entire
+        // engine RenderSprite + drawing-handle + emit cost (~7 ms of `entRender` in live in-game).
+        // This is safe by construction for inert sprites (their output cannot change given the same
+        // pos/rot/camera); as a safety net the whole cache is force-refreshed every
+        // EntReplayRefreshPeriod frames, so even an exotic mutation self-corrects within that window.
+        public static bool EntityReplayEnabled;
+        public static int EntReplayRefreshPeriod = 15;
+        private static int _worldToPixelVersion;
+        private Matrix3x2 _lastWorldToPixel = Matrix3x2.Identity;
+        private int _entReplayFrames;
+        private readonly Dictionary<EntityUid, SpriteReplay> _spriteReplays = new();
+        private const int SpriteReplayCap = 4096;
+
+        private struct SpriteReplay
+        {
+            public int Version;
+            public float Px, Py, Rot;
+            public int TexId;
+            public float[] Quad;
+        }
 
         private void DrawWorldEntities(Viewport vp, IEye eye)
         {
@@ -1934,6 +1967,7 @@ namespace Robust.Client.Graphics.Clyde
             var handle = _renderHandle!.DrawingHandleWorld;
             var worldAABB = CalcWorldAABB(vp, eye).Enlarged(1);
 
+            WebProf.Begin(WebProf.EntitiesGatherSlot);
             _worldSprites.Clear();
             var query = entMan.EntityQueryEnumerator<SpriteComponent, TransformComponent>();
             while (query.MoveNext(out var uid, out var sprite, out var xform))
@@ -1953,7 +1987,7 @@ namespace Robust.Client.Graphics.Clyde
                     subfloor.OriginalDrawDepth == null)
                     continue;
 
-                var (pos, _) = _worldTransformSystem.GetWorldPositionRotation(uid);
+                var (pos, rot) = _worldTransformSystem.GetWorldPositionRotation(uid);
                 if (pos.X < worldAABB.Left - 1 || pos.X > worldAABB.Right + 1 ||
                     pos.Y < worldAABB.Bottom - 1 || pos.Y > worldAABB.Top + 1)
                     continue;
@@ -1962,11 +1996,13 @@ namespace Robust.Client.Graphics.Clyde
                 // secondary y-sort key (Clyde.Sprite SpriteSortItem._ySort = SpriteScreenBB.Top), not the
                 // entity's center Y. Using world Y here mis-orders sprites of different heights at the
                 // same location and can look like wrong layering / z-discord when the eye turns.
-                var screenTop = ComputeSpriteScreenTop(sprite, pos);
-                _worldSprites.Add((uid, sprite, xform, pos, screenTop));
+                var screenTop = ComputeSpriteScreenTop(sprite, pos, rot);
+                _worldSprites.Add((uid, sprite, xform, pos, rot, screenTop));
                 WebProf.CountSprites();
             }
+            WebProf.End(WebProf.EntitiesGatherSlot);
 
+            WebProf.Begin(WebProf.EntitiesSortSlot);
             // Sort in engine order: DrawDepth (asc), RenderOrder (asc), then the sprite's screen-space
             // bounding-box top (asc — the engine y-sorts "behind" as the top of the sprite's BB), then
             // Uid for determinism. Exactly mirrors Clyde.Sprite.SpriteSortItem.
@@ -1980,16 +2016,74 @@ namespace Robust.Client.Graphics.Clyde
                 if (cmp != 0) return cmp;
                 return a.Uid.CompareTo(b.Uid);
             });
+            WebProf.End(WebProf.EntitiesSortSlot);
 
-            foreach (var (uid, sprite, _, pos, _) in _worldSprites)
+            WebProf.Begin(WebProf.EntitiesRenderSlot);
+            var replay = EntityReplayEnabled;
+            var forceFull = false;
+            if (replay && ++_entReplayFrames >= EntReplayRefreshPeriod)
+            {
+                // Periodic catch-all: re-render everything this frame so no stale replay can persist.
+                _entReplayFrames = 0;
+                forceFull = true;
+            }
+
+            // The gather already read the current-frame world position+rotation above; reuse it for the
+            // draw (avoids a redundant per-sprite transform-hierarchy walk at render time — the entities
+            // cannot change mid-frame on this single-threaded render path).
+            foreach (var (uid, sprite, _, pos, rot, _) in _worldSprites)
             {
                 try
                 {
-                    // Re-read the world rotation at draw time (the entities were found up to one
-                    // frame stale below; a fresh transform keeps recently-moved sprites aligned).
-                    var (posf, rotf) = _worldTransformSystem.GetWorldPositionRotation(uid);
-                    handle.Modulate = LightAt(posf);
-                    _worldSpriteSystem.RenderSprite((uid, sprite), handle, eye.Rotation, rotf, posf);
+                    var rotTheta = (float)rot.Theta;
+                    if (replay && !forceFull && sprite.IsInert &&
+                        _spriteReplays.TryGetValue(uid, out var rp) &&
+                        rp.Version == _worldToPixelVersion &&
+                        rp.Px == pos.X && rp.Py == pos.Y && rp.Rot == rotTheta)
+                    {
+                        // Replay the captured quad — no RenderSprite, no handle, no emit.
+                        SSMV.WebClient.Renderer.WebGlBridge.CmdWorldTqData(rp.TexId, rp.Quad);
+                        WebProf.CountReplays();
+                        continue;
+                    }
+
+                    handle.Modulate = LightAt(pos);
+                    var capture = false;
+                    if (replay && sprite.IsInert)
+                    {
+                        // Only single-quad inert sprites are captured (multi-quad sprites are rejected
+                        // by the recorder and simply re-render every frame, as before).
+                        SSMV.WebClient.Renderer.WebGlBridge.BeginReplayRecord();
+                        capture = true;
+                    }
+                    try
+                    {
+                        _worldSpriteSystem.RenderSprite((uid, sprite), handle, eye.Rotation, rot, pos);
+                    }
+                    finally
+                    {
+                        if (capture)
+                        {
+                            if (SSMV.WebClient.Renderer.WebGlBridge.EndReplayRecord(out var texId, out var quad))
+                            {
+                                if (_spriteReplays.Count >= SpriteReplayCap)
+                                    _spriteReplays.Clear();
+                                _spriteReplays[uid] = new SpriteReplay
+                                {
+                                    Version = _worldToPixelVersion,
+                                    Px = pos.X,
+                                    Py = pos.Y,
+                                    Rot = rotTheta,
+                                    TexId = texId,
+                                    Quad = quad,
+                                };
+                            }
+                            else if (_spriteReplays.Count > 0)
+                            {
+                                _spriteReplays.Remove(uid);
+                            }
+                        }
+                    }
                 }
                 catch (Exception e)
                 {
@@ -2000,13 +2094,16 @@ namespace Robust.Client.Graphics.Clyde
                     }
                 }
             }
+            WebProf.End(WebProf.EntitiesRenderSlot);
 
             handle.Modulate = Color.White;
         }
 
         /// <summary>Projects the sprite's local bounding box into absolute screen pixels and returns
-        /// the minimum (top) screen Y, matching the desktop's SpriteScreenBB.Top y-sort key.</summary>
-        private float ComputeSpriteScreenTop(SpriteComponent sprite, System.Numerics.Vector2 worldPos)
+        /// the minimum (top) screen Y, matching the desktop's SpriteScreenBB.Top y-sort key. <paramref
+        /// name="worldRot"/> is the already-computed world rotation (from the gather) — avoids a
+        /// redundant transform-hierarchy walk per sprite.</summary>
+        private float ComputeSpriteScreenTop(SpriteComponent sprite, System.Numerics.Vector2 worldPos, Angle worldRot)
         {
             try
             {
@@ -2014,8 +2111,7 @@ namespace Robust.Client.Graphics.Clyde
                 if (local == Robust.Shared.Maths.Box2.Empty)
                     return -worldPos.Y;
 
-                var rot = _worldTransformSystem.GetWorldRotation(sprite.Owner);
-                var worldMatrix = Matrix3x2.CreateRotation((float)rot.Theta) *
+                var worldMatrix = Matrix3x2.CreateRotation((float)worldRot.Theta) *
                                   Matrix3x2.CreateTranslation(worldPos);
                 Span<System.Numerics.Vector2> corners = stackalloc System.Numerics.Vector2[]
                 {

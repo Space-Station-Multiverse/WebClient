@@ -317,6 +317,11 @@ namespace Robust.Client.Graphics.Clyde
         // commands land at real screen pixels.
         private Matrix3x2 _baseTransform = Matrix3x2.Identity;
 
+        // Cached _transform * _baseTransform. The engine draws a quad as 4 corner Transforms with an
+        // unchanged (transform, baseTransform) pair; recomputing the product on every corner was a
+        // pure 4x waste on the wasm-hot entity path (SpriteSystem emits ~600 quads/frame).
+        private Matrix3x2 _composite = Matrix3x2.Identity;
+
         public WebDrawingHandleWorld(ClydeWebGL clyde, Texture white, WebRenderHandle renderHandle) : base(white)
         {
             _clyde = clyde;
@@ -326,6 +331,7 @@ namespace Robust.Client.Graphics.Clyde
         public void SetBaseTransform(in Matrix3x2 matrix)
         {
             _baseTransform = matrix;
+            _composite = _transform * _baseTransform;
         }
 
         public Matrix3x2 GetBaseTransform()
@@ -336,6 +342,7 @@ namespace Robust.Client.Graphics.Clyde
         public override void SetTransform(in Matrix3x2 matrix)
         {
             _transform = matrix;
+            _composite = _transform * _baseTransform;
         }
 
         public override Matrix3x2 GetTransform()
@@ -530,7 +537,7 @@ namespace Robust.Client.Graphics.Clyde
         {
             // Model transform (world units, set by game code) followed by the world->pixel
             // projection; row-vector convention: p * (_transform * _baseTransform).
-            return Vector2.Transform(p, _transform * _baseTransform);
+            return Vector2.Transform(p, _composite);
         }
     }
 }

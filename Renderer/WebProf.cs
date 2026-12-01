@@ -27,21 +27,26 @@ internal static class WebProf
     public const int GridsSlot = 9;
     public const int EntitiesSlot = 10;
     public const int OverlaysSlot = 11;
+    public const int EntitiesGatherSlot = 12;
+    public const int EntitiesSortSlot = 13;
+    public const int EntitiesRenderSlot = 14;
 
     private const int LogEvery = 120;
 
-    private static readonly long[] Acc = new long[13];
-    private static readonly long[] Cur = new long[13];
+    private static readonly long[] Acc = new long[15];
+    private static readonly long[] Cur = new long[15];
     private static int _frames;
 
     // Per-window counters for the world pass (reset with the timing window).
     private static int _tilesDrawn;
     private static int _spritesDrawn;
     private static int _overlayDraws;
+    private static int _replaysDrawn;
 
     public static void CountTiles() => _tilesDrawn++;
     public static void CountSprites() => _spritesDrawn++;
     public static void CountOverlays() => _overlayDraws++;
+    public static void CountReplays() => _replaysDrawn++;
 
     private static readonly (int Slot, string Name)[] Names =
     {
@@ -57,6 +62,9 @@ internal static class WebProf
         (GridsSlot, "grids"),
         (EntitiesSlot, "entities"),
         (OverlaysSlot, "overlays"),
+        (EntitiesGatherSlot, "entGather"),
+        (EntitiesSortSlot, "entSort"),
+        (EntitiesRenderSlot, "entRender"),
     };
 
     private static bool _frequencyPrinted;
@@ -129,6 +137,7 @@ internal static class WebProf
         sb.Append(" tiles=").Append(_tilesDrawn)
           .Append(" sprites=").Append(_spritesDrawn)
           .Append(" overlays=").Append(_overlayDraws)
+          .Append(" replays=").Append(_replaysDrawn)
           .Append(" uicacheHits=").Append(Robust.Client.Graphics.Clyde.ClydeWebGL.UiCacheHits)
           .Append(" uicacheRebuilds=").Append(Robust.Client.Graphics.Clyde.ClydeWebGL.UiCacheRebuilds);
 
@@ -178,6 +187,7 @@ internal static class WebProf
         _tilesDrawn = 0;
         _spritesDrawn = 0;
         _overlayDraws = 0;
+        _replaysDrawn = 0;
         Robust.Client.Graphics.Clyde.ClydeWebGL.UiTexQuads = 0;
         Robust.Client.Graphics.Clyde.ClydeWebGL.UiSolidRects = 0;
         Robust.Client.Graphics.Clyde.ClydeWebGL.UiTris = 0;

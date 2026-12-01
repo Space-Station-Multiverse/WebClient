@@ -291,6 +291,10 @@
             //                    forced refresh — NOT on key/mouse input, so WASD movement no longer
             //                    defeats the cache; animated HUD sprites update at the reduced cadence)
             //   ?uicacheperiod=N : frames between forced chrome re-bakes (default 6)
+            //   ?entcache=1    : enable the opt-in entity replay cache ("entity fast path") — INERT
+            //                    single-quad sprites are replayed from a captured NDC quad while their
+            //                    position/rotation/camera are unchanged (skips engine RenderSprite);
+            //                    force-refreshed every ?entcacheperiod=N frames (default 15)            
             if (Nav.Uri.Contains("nobatch=1"))
                 Renderer.WebGlBridge.WorldBatchingEnabled = false;
             if (Nav.Uri.Contains("notilecache=1"))
@@ -304,6 +308,12 @@
                 Robust.Client.Graphics.Clyde.ClydeWebGL.UiCompositeEnabled = true;
                 if (GetQueryParam("uicacheperiod") is { } period && int.TryParse(period, out var p) && p >= 1)
                     Robust.Client.Graphics.Clyde.ClydeWebGL.UiCacheRefreshPeriod = p;
+            }
+            if (Nav.Uri.Contains("entcache=1"))
+            {
+                Robust.Client.Graphics.Clyde.ClydeWebGL.EntityReplayEnabled = true;
+                if (GetQueryParam("entcacheperiod") is { } period && int.TryParse(period, out var p) && p >= 1)
+                    Robust.Client.Graphics.Clyde.ClydeWebGL.EntReplayRefreshPeriod = p;
             }
 
             // Diagnostic that renders a synthetic browser-side world (grid tiles + a sprite entity)

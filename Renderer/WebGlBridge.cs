@@ -552,6 +552,70 @@ namespace SSMV.WebClient.Renderer;
         v[o + 16] = r; v[o + 17] = g; v[o + 18] = b; v[o + 19] = a;
         _wbVertsCount = o + 20;
         _wbCount++;
+
+        if (_wbRecord && _wbRecordCount == 0)
+        {
+            _wbRecordTexId = texId;
+            Array.Copy(v, o, _wbRecordBuf, 0, 20);
+        }
+        if (_wbRecord)
+            _wbRecordCount += 20;
+    }
+
+    // ---- entity replay-cache support (opt-in ?entcache=1) ----
+    // Captures the exact NDC payload of the single quad a simple "inert" sprite emits, so a static
+    // sprite can be REPLAYED into the batch next frame without re-running the engine's
+    // RenderSprite + drawing-handle work. The captured payload is written through the SAME
+    // accumulator, so draw order and texture-run batching are preserved byte-for-byte.
+    private static bool _wbRecord;
+    private static int _wbRecordTexId;
+    private static int _wbRecordCount;
+    private static readonly float[] _wbRecordBuf = new float[20];
+
+    /// <summary>Starts recording the (single) world quad emitted during the next RenderSprite call.</summary>
+    public static void BeginReplayRecord()
+    {
+        _wbRecord = true;
+        _wbRecordTexId = 0;
+        _wbRecordCount = 0;
+    }
+
+    /// <summary>Ends recording. Returns the captured quad payload when exactly ONE quad was emitted
+    /// (the eligible simple-sprite case) — otherwise false (nothing to cache).</summary>
+    public static bool EndReplayRecord(out int texId, out float[] quad)
+    {
+        _wbRecord = false;
+        texId = _wbRecordTexId;
+        quad = null!;
+        if (_wbRecordTexId == 0 || _wbRecordCount != 20)
+            return false;
+        quad = (float[])_wbRecordBuf.Clone();
+        return true;
+    }
+
+    /// <summary>Replays a previously-captured 20-float NDC quad for one sprite into the current
+    /// world texture run (same accumulation rules as <see cref="CmdWorldTq"/>).</summary>
+    public static void CmdWorldTqData(int texId, ReadOnlySpan<float> q)
+    {
+        if (q.Length != 20)
+            return;
+        if (!_wbActive || !WorldBatchingEnabled)
+        {
+            CmdTq(texId, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7],
+                q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15], q[16], q[17], q[18], q[19]);
+            return;
+        }
+
+        if (_wbTexId != 0 && _wbTexId != texId)
+            FlushWorldBatch();
+
+        if (_wbVertsCount + 20 > _wbVerts.Length)
+            Array.Resize(ref _wbVerts, Math.Max(_wbVerts.Length * 2, _wbVertsCount + 20));
+
+        _wbTexId = texId;
+        q.CopyTo(_wbVerts.AsSpan(_wbVertsCount));
+        _wbVertsCount += 20;
+        _wbCount++;
     }
 
     /// <summary>Binds the browser-side UI-compositing cache FBO and clears it transparent, so the

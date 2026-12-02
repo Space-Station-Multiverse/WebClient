@@ -945,11 +945,16 @@ public static partial class FrameDriver
         // --- input (before simulation) ---
         try
         {
+            WebProf.Frame(WebProf.EngineInputSlot, true);
             _input?.Invoke(_gameController, new object?[] { realFrameEvent });
         }
         catch (Exception e)
         {
             System.Console.WriteLine($"[frame] input failed: {e}");
+        }
+        finally
+        {
+            WebProf.Frame(WebProf.EngineInputSlot, false);
         }
 
         // --- simulation ticks ---
@@ -958,6 +963,7 @@ public static partial class FrameDriver
         try
         {
             var ran = 0;
+            WebProf.Begin(WebProf.EngineTickSlot);
             while (accumulator >= tickPeriod && ran < 64)
             {
                 accumulator -= tickPeriod;
@@ -982,6 +988,7 @@ public static partial class FrameDriver
                 timing.CurTick = new GameTick(timing.CurTick.Value + 1);
                 tickPeriod = timing.CalcAdjustedTickPeriod();
             }
+            WebProf.End(WebProf.EngineTickSlot);
 
             if (!timing.Paused)
                 timing.TickRemainder = accumulator / timing.TimeScale;
@@ -994,11 +1001,16 @@ public static partial class FrameDriver
         // --- update (out of simulation) ---
         try
         {
+            WebProf.Frame(WebProf.EngineUpdateSlot, true);
             _update?.Invoke(_gameController, new object?[] { realFrameEvent });
         }
         catch (Exception e)
         {
             System.Console.WriteLine($"[frame] update failed: {e}");
+        }
+        finally
+        {
+            WebProf.Frame(WebProf.EngineUpdateSlot, false);
         }
     }
 

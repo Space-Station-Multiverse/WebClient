@@ -296,9 +296,45 @@ namespace Robust.Client.Graphics.Clyde
         internal bool TryResolveTexture(Texture texture, UIBox2? subRegion, bool worldSpace, out int id, out float u0,
             out float v0, out float u1, out float v1)
         {
-            UIBox2 sub = subRegion ?? UIBox2.FromDimensions(0, 0, texture.Width, texture.Height);
-            u0 = v0 = u1 = v1 = 0f;
             Resolves++;
+            u0 = v0 = u1 = v1 = 0f;
+            id = 0;
+
+            // Fast path: the overwhelmingly common case is a FULL-texture draw (subRegion == null) —
+            // every entity sprite goes through DrawingHandleWorld.DrawTextureRect -> DrawTextureRectRegion
+            // with no sub-region. This returns the same values as the general path below with none of
+            // the per-quad division/multiply work (~600 calls/frame on the entity hot path).
+            if (subRegion == null)
+            {
+                if (texture is AtlasTexture at0)
+                {
+                    if (!TryGetTextureId(at0, out id))
+                        return false;
+                    var n = at0.NormalizedSubRegion;
+                    u0 = n.Left;
+                    u1 = n.Right;
+                    if (worldSpace)
+                    {
+                        v0 = n.Top;
+                        v1 = n.Bottom;
+                    }
+                    else
+                    {
+                        var top = 1f - n.Top;
+                        v0 = top;
+                        v1 = top + n.Height;
+                    }
+                    return true;
+                }
+
+                if (!TryGetTextureId(texture, out id))
+                    return false;
+                u0 = v0 = 0f;
+                u1 = v1 = 1f;
+                return true;
+            }
+
+            UIBox2 sub = subRegion.Value;
 
             if (texture is AtlasTexture at)
             {

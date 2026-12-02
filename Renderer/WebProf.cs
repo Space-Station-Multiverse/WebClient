@@ -30,11 +30,14 @@ internal static class WebProf
     public const int EntitiesGatherSlot = 12;
     public const int EntitiesSortSlot = 13;
     public const int EntitiesRenderSlot = 14;
+    public const int EngineInputSlot = 15;
+    public const int EngineTickSlot = 16;
+    public const int EngineUpdateSlot = 17;
 
     private const int LogEvery = 120;
 
-    private static readonly long[] Acc = new long[15];
-    private static readonly long[] Cur = new long[15];
+    private static readonly long[] Acc = new long[19];
+    private static readonly long[] Cur = new long[19];
     private static int _frames;
 
     // Per-window counters for the world pass (reset with the timing window).
@@ -65,6 +68,9 @@ internal static class WebProf
         (EntitiesGatherSlot, "entGather"),
         (EntitiesSortSlot, "entSort"),
         (EntitiesRenderSlot, "entRender"),
+        (EngineInputSlot, "engInput"),
+        (EngineTickSlot, "engTick"),
+        (EngineUpdateSlot, "engUpdate"),
     };
 
     private static bool _frequencyPrinted;

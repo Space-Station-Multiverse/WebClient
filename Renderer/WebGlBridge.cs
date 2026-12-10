@@ -799,6 +799,28 @@ namespace SSMV.WebClient.Renderer;
     private static bool _zeroCopyTested;
     public static bool ZeroCopyForcedOff;
 
+    // Dedicated pinned buffer for the zero-copy NETWORK outbound concatenation (separate from the
+    // render command buffer so the drain and the render flush can't race on the async worker read).
+    private const int NetBufCapacity = 1 << 20;                  // up to 1 MiB of outbound frames / flush
+    private static readonly byte[] _netBuf = GC.AllocateArray<byte>(NetBufCapacity, pinned: true);
+    private static readonly nint _netBufAddr = Marshal.UnsafeAddrOfPinnedArrayElement(_netBuf, 0);
+
+    /// <summary>Pinned network-frame concatenation buffer + helper to send it zero-copy to the
+    /// network worker (writes into the wasm heap; ssmv.webgl.js wsSendFromHeap slices + transfers).
+    /// Returns true when the JS call was made with the address/length (no Blazor byte[] marshalling).</summary>
+    public static bool SendNetBatchFromHeap(byte[] payload)
+    {
+        if (_js == null || payload.Length == 0 || payload.Length > NetBufCapacity)
+            return false; // caller should fall back to the marshal path
+        Buffer.BlockCopy(payload, 0, _netBuf, 0, payload.Length);
+        var addr = unchecked((int)(long)_netBufAddr) + _directBufAddrBias;
+        if (_js is IJSInProcessRuntime sync)
+            sync.InvokeVoid("SSMVWebGL.wsSendFromHeap", addr, payload.Length);
+        else
+            _ = _js.InvokeVoidAsync("SSMVWebGL.wsSendFromHeap", addr, payload.Length).AsTask();
+        return true;
+    }
+
     // Diagnostic (periodic log): where the per-frame "flush" time goes — how much is the game
     // transport drain, the (now memcpy) copy, and the JS dispatch/execution.
     private static long _lastFlushDiagMs;

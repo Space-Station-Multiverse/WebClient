@@ -1908,20 +1908,22 @@
         startLoop();
     }
 
-    // ---- WebSocket game transport (based on the transfer-WS pattern) ----
-    // The browser can't open raw TCP/UDP game sockets, so the game channel rides over WebSocket.
-    // SSMVWebGL keeps ONE websocket; bytes flow both ways. The server endpoint is provided by the
-    // engine's WebSocket game transport (additive, mirrors ServerTransferImplWebSocket).
+    // ---- WebSocket game transport (dedicated network worker) ----
+    // The game WebSocket now lives in a dedicated Worker (ssmv.network.js). This main thread keeps
+    // the high-level state/status/self-heal/raw-probe logic and RELAYS connect/send/inbound to the
+    // worker — so the actual WebSocket + send() run on a separate thread, off the JS main thread
+    // that also runs the wasm game and the GL renderer. Outbound frames are transferred to the
+    // worker zero-copy; inbound datagrams are transferred back. The wire format is unchanged.
+    let netWorker = null;
     let wsUrl = null;
-    let wsSock = null;
-    let wsQueue = [];     // outbound binary frames while connecting
     let wsOpen = false;
-    let wsPending = 0;    // async messages in flight (backpressure)
+    let wsPending = 0;    // async messages in flight (backpressure, main-thread side)
     let wsInLogs = 0;
     let wsLastSend = 0;   // for the self-heal watchdog (see startLoop)
     let wsRawOk = null;   // null = untested; true = ArrayBuffer->byte[] marshalling probed OK
     let wsIntentionalClose = false;
     let wsConnectTimer = null;
+    let wsConnectResolvers = [];
     // Once a connection error is shown, later background status updates (e.g. Home.razor's
     // "connecting…") must not overwrite it. A new connection attempt clears this.
     let renderStatusError = false;
@@ -1929,6 +1931,51 @@
     // After the transport connects, normal status updates are ignored and the overlay disappears;
     // it only comes back for an error (e.g. the server dropping).
     let statusSuppressed = false;
+
+    function ensureNetWorker() {
+        if (netWorker) return netWorker;
+        netWorker = new Worker("ssmv.network.js");
+        netWorker.onmessage = (e) => onNetWorkerMsg(e.data);
+        netWorker.onerror = (e) => {
+            console.error("SSMVNet: worker error", e && e.message);
+            notifyDisconnected("network worker failed — reload to reconnect", false);
+        };
+        return netWorker;
+    }
+
+    function onNetWorkerMsg(msg) {
+        if (!msg) return;
+        try {
+            if (msg.t === "in") {
+                handleInbound(msg.d);
+            } else if (msg.t === "state") {
+                const wasOpen = wsOpen;
+                wsOpen = !!msg.open;
+                wsIntentionalClose = false;
+                if (msg.open) {
+                    renderStatusError = false;
+                    window.SSMVWebGL.setRenderStatus("connected to " + wsUrl);
+                    statusSuppressed = true;
+                    const resolvers = wsConnectResolvers;
+                    wsConnectResolvers = [];
+                    for (const r of resolvers) r(true);
+                } else if (wasOpen || msg.fail) {
+                    if (msg.fail) {
+                        const resolvers = wsConnectResolvers;
+                        wsConnectResolvers = [];
+                        for (const r of resolvers) r(false);
+                        notifyDisconnected("cannot reach game server at " + wsUrl + " — is the server running?", true);
+                    } else {
+                        notifyDisconnected("disconnected from server" +
+                            (msg.reason ? " (" + msg.reason + ")" : (msg.code ? " (code " + msg.code + ")" : "")) +
+                            " — reload to reconnect", false);
+                    }
+                }
+            }
+        } catch (e) {
+            console.error("SSMVNet: main message handler failed", e);
+        }
+    }
 
     // Surface connection loss in the always-visible status overlay (and to the .NET transport,
     // which flips its IsConnected state). Without this the game just silently freezes on a dead
@@ -1960,139 +2007,104 @@
         return wsRawOk;
     }
 
-    async function wsConnect(url) {
+    // Inbound datagram from the worker → wasm (raw-marshal probe first, base64 fallback).
+    async function handleInbound(raw) {
+        if (!window.DotNet) return;
+        try {
+            if (await ensureWsRawOk()) {
+                // IMPORTANT: pass a TypedArray, NOT a raw ArrayBuffer. Blazor's JSInterop marshals
+                // Uint8Array -> byte[] for [JSInvokable] params, but a bare ArrayBuffer is not
+                // auto-converted and the invocation is silently dropped.
+                let u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+                DotNet.invokeMethodAsync("SSMV.WebClient", "OnWsMessageRaw", u8);
+                return;
+            }
+            let u = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+            if (wsInLogs < 8) { wsInLogs++; console.log("SSMVWS recv " + u.length + " bytes: " + Array.prototype.map.call(u.subarray(0, 16), b => b.toString(16).padStart(2, '0')).join('')); }
+            let s = "";
+            for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
+            DotNet.invokeMethodAsync("SSMV.WebClient", "OnWsMessage", btoa(s));
+        } catch (e) {
+            console.error("SSMVWebGL: ws message marshal failed", e);
+        }
+    }
+
+    function wsConnect(url) {
         wsUrl = url;
         renderStatusError = false;
         statusSuppressed = false;
-        if (wsSock) { wsIntentionalClose = true; try { wsSock.close(); } catch (e) {} wsSock = null; wsOpen = false; }
+        wsIntentionalClose = true;
+        try { ensureNetWorker().postMessage({ t: "close" }); } catch (e) { }
         wsIntentionalClose = false;
         if (wsConnectTimer) { clearTimeout(wsConnectTimer); wsConnectTimer = null; }
-        await new Promise((resolve, reject) => {
-            let sock;
-            try {
-                sock = new WebSocket(url);
-            } catch (e) {
-                notifyDisconnected("cannot reach game server at " + url + " (" + e + ")", true);
-                reject(e);
-                return;
-            }
-            wsSock = sock;
-            let settled = false;
-            // Without this a server that is down (or silently drops the TCP handshake) leaves the
-            // client on "connecting…" forever (BUG-002).
+        return new Promise((resolve) => {
+            // 15s connect timeout (BUG-002: a dead server must not hang "connecting…" forever).
             wsConnectTimer = setTimeout(() => {
-                if (settled) return;
-                settled = true;
-                try { sock.close(); } catch (e) {}
+                const resolvers = wsConnectResolvers;
+                wsConnectResolvers = [];
                 wsOpen = false;
                 const msg = "cannot reach game server at " + url + " — connection timed out (is the server running?)";
                 console.error("SSMVWS " + msg);
                 notifyDisconnected(msg, true);
-                reject(new Error(msg));
+                for (const r of resolvers) r(false);
+                resolve(false);
             }, 15000);
-            sock.binaryType = "arraybuffer";
-            sock.onopen = () => {
-                if (wsSock !== sock) return;
-                settled = true;
+            wsConnectResolvers.push((ok) => {
                 if (wsConnectTimer) { clearTimeout(wsConnectTimer); wsConnectTimer = null; }
-                wsOpen = true;
-                wsIntentionalClose = false;
+                if (!ok) { resolve(false); return; }
                 console.log("SSMVWS open " + url);
-                window.SSMVWebGL.setRenderStatus("connected to " + url);
-                // Boot/connect status is no longer useful once the game transport is live; hide the
-                // top overlay (it reappears only for errors).
-                statusSuppressed = true;
-                flushWsQueue();
-                resolve();
-            };
-            sock.onerror = (e) => {
-                console.error("SSMVWS error " + url, e);
-                if (!settled) {
-                    settled = true;
-                    if (wsConnectTimer) { clearTimeout(wsConnectTimer); wsConnectTimer = null; }
-                    wsOpen = false;
-                    notifyDisconnected("cannot reach game server at " + url + " — is the server running?", true);
-                    reject(e);
-                }
-            };
-            sock.onclose = (ev) => {
-                if (wsConnectTimer) { clearTimeout(wsConnectTimer); wsConnectTimer = null; }
-                const wasOpen = wsOpen && wsSock === sock;
-                wsOpen = false;
-                console.log("SSMVWS closed " + url + " code=" + (ev && ev.code));
-                if (!wsIntentionalClose && wasOpen) {
-                    const detail = ev && ev.reason ? " (" + ev.reason + ")" : (ev && ev.code ? " (code " + ev.code + ")" : "");
-                    notifyDisconnected("disconnected from server" + detail + " — reload to reconnect", false);
-                }
-            };
-            sock.onmessage = async (ev) => {
-                if (!window.DotNet) return;
-                try {
-                    let raw = ev.data;
-                    if (await ensureWsRawOk()) {
-                        // IMPORTANT: pass a TypedArray, NOT a raw ArrayBuffer. Blazor's JSInterop
-                        // marshals Uint8Array -> byte[] for [JSInvokable] params, but a bare
-                        // ArrayBuffer is not auto-converted and the invocation is silently dropped
-                        // (which would break the whole inbound datagram path / connect handshake).
-                        let u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-                        DotNet.invokeMethodAsync("SSMV.WebClient", "OnWsMessageRaw", u8);
-                        return;
-                    }
-                    let u = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-                    if (wsInLogs < 8) { wsInLogs++; console.log("SSMVWS recv " + u.length + " bytes: " + Array.prototype.map.call(u.subarray(0, 16), b => b.toString(16).padStart(2, '0')).join('')); }
-                    let s = "";
-                    for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
-                    DotNet.invokeMethodAsync("SSMV.WebClient", "OnWsMessage", btoa(s));
-                } catch (e) {
-                    console.error("SSMVWebGL: ws message marshal failed", e);
-                }
-            };
+                resolve(true);
+            });
+            try {
+                ensureNetWorker().postMessage({ t: "connect", url: url });
+            } catch (e) {
+                notifyDisconnected("cannot reach game server at " + url + " (" + e + ")", true);
+                for (const r of wsConnectResolvers) r(false);
+                wsConnectResolvers = [];
+                resolve(false);
+            }
         });
-        return wsOpen;
-    }
-
-    function flushWsQueue() {
-        if (!wsOpen) return;
-        for (const b of wsQueue) {
-            if (b && b.__batch) splitSendBatch(b.data);
-            else wsSock.send(b);
-        }
-        wsQueue.length = 0;
-    }
-
-    // Splits a length-prefixed concatenation of frames into individual WebSocket sends.
-    function splitSendBatch(data) {
-        const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-        let off = 0;
-        const n = data.byteLength;
-        while (off + 4 <= n) {
-            const len = dv.getInt32(off, true);
-            off += 4;
-            if (len < 0 || off + len > n) break;
-            wsSock.send(data.subarray(off, off + len));
-            off += len;
-        }
     }
 
     function wsSendBytes(bytes) {
         wsLastSend = performance.now();
-        if (!wsSock || !wsOpen) { wsQueue.push(bytes); return true; }
-        try { wsSock.send(bytes); return true; } catch (e) { console.error("SSMVWebGL: wsSend failed", e); return false; }
+        // bytes is a one-shot marshalled copy; transfer its buffer to the worker zero-copy.
+        const ab = bytes.buffer instanceof ArrayBuffer ? bytes.buffer : bytes;
+        try { ensureNetWorker().postMessage({ t: "send-frame", d: ab }, [ab]); return true; }
+        catch (e) { console.error("SSMVWebGL: wsSend failed", e); return false; }
     }
 
     // Sends MULTIPLE game datagrams from ONE interop call. `data` is a length-prefixed concatenation
-    // of frames ([int32 LE n][n bytes] ...); each frame is sent as its own WebSocket message (the
-    // wire format is unchanged). The previous per-frame wsSendBytes cost one full JSInterop dispatch
-    // + byte[] marshalling PER datagram — during floods that was the dominant "drain" cost (measured
-    // up to ~34ms/frame). Batching to one call removes the per-frame dispatch overhead.
+    // of frames ([int32 LE n][n bytes] ...); the worker splits it back into individual WebSocket
+    // messages (the wire format is unchanged). Transferred to the worker zero-copy. The previous
+    // per-frame wsSendBytes cost one full JSInterop dispatch + byte[] marshalling PER datagram, and
+    // even after batching the send ran on the JS main thread — moving it into the worker removes the
+    // main-thread send + its interop marshalling entirely.
     function wsSendBytesBatch(data) {
         wsLastSend = performance.now();
-        if (!wsSock || !wsOpen) { wsQueue.push({ __batch: true, data: data }); return true; }
+        const ab = data.buffer instanceof ArrayBuffer ? data.buffer : data;
+        try { ensureNetWorker().postMessage({ t: "send-batch", d: ab }, [ab]); return true; }
+        catch (e) { console.error("SSMVWebGL: wsSendBytesBatch failed", e); return false; }
+    }
+
+    // Zero-copy outbound batch: the C# transport writes the length-prefixed concatenation into its
+    // pinned wasm-heap buffer; this synchronously slices the bytes out of the shared heap into a
+    // fresh ArrayBuffer and transfers it to the network worker — no Blazor byte[] marshalling and no
+    // main-thread copy beyond one native slice. MUST be synchronous (the render flush reuses the
+    // same heap region later this frame).
+    function wsSendFromHeap(addr, length) {
+        wsLastSend = performance.now();
         try {
-            splitSendBatch(data);
+            const rt = getDotnetRuntime(0);
+            const h = rt && rt.Module && rt.Module.HEAP8;
+            if (!h) return false;
+            const b = h.buffer;
+            if (addr + length > b.byteLength) return false;
+            const copy = new Uint8Array(b, addr, length).slice(); // fresh copy for the worker
+            ensureNetWorker().postMessage({ t: "send-batch", d: copy.buffer }, [copy.buffer]);
             return true;
         } catch (e) {
-            console.error("SSMVWebGL: wsSendBytesBatch failed", e);
+            console.error("SSMVWebGL: wsSendFromHeap failed", e);
             return false;
         }
     }
@@ -2107,8 +2119,9 @@
     function wsClose() {
         wsIntentionalClose = true;
         if (wsConnectTimer) { clearTimeout(wsConnectTimer); wsConnectTimer = null; }
-        if (wsSock) { try { wsSock.close(); } catch (e) {} }
-        wsSock = null; wsOpen = false;
+        if (netWorker) { try { netWorker.postMessage({ t: "close" }); } catch (e) { } }
+        wsOpen = false;
+        wsConnectResolvers = [];
     }
 
     // Outbound game-datagram pump: flush frames queued by the .NET Lidgren network thread on a
@@ -2150,6 +2163,7 @@
         wsSendB64: wsSendB64,
         wsSendBytes: wsSendBytes,
         wsSendBytesBatch: wsSendBytesBatch,
+        wsSendFromHeap: wsSendFromHeap,
         wsClose: wsClose,
         lightingSupported: lightingSupported,
         // Diagnostic: per-frame batching/draw statistics (last finished batch of the stream).

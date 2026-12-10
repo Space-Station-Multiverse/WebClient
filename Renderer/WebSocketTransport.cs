@@ -66,6 +66,14 @@ public static partial class WebSocketTransport
             off += batch[i].Length;
         }
 
+        // Preferred zero-copy path: write the concatenation into the dedicated wasm-heap buffer and
+        // pass (address,length) — the JS side slices it out of the shared heap and transfers it to the
+        // network worker. No Blazor byte[] marshalling / copy on the main thread (the drain measured
+        // ~4-6ms of marshalling before this when sending large floods).
+        if (WebGlBridge.SendNetBatchFromHeap(concat))
+            return;
+
+        // Fallback (heap path unavailable): single marshalled interop call as before.
         if (WebGlBridge.JsRuntime is IJSInProcessRuntime sync)
             sync.InvokeVoid("SSMVWebGL.wsSendBytesBatch", concat);
         else

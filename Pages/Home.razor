@@ -103,6 +103,7 @@
 
             // Renderer must be usable before textures can be created; init it first for rendertest.
             WebGlBridge.SetRuntime(JS);
+            SSMV.WebClient.Audio.WebAudioBridge.SetRuntime(JS);
 
             // Fast net-only test: minimal IoC boot + the REAL client NetManager initialized, with
             // the socket shimmed to the WebSocket relay, then ClientConnect. No content preload, so
@@ -193,6 +194,7 @@
                 await SetStatus("initializing WebGL2 canvas...");
                 var rok = await WebGlBridge.EnsureInitAsync();
                 await SetStatus(rok ? "WebGL2 canvas initialized" : "FAILED to init WebGL2");
+                await SSMV.WebClient.Audio.WebAudioBridge.EnsureInitAsync(0.5f, false, "linear");
 
                 foreach (var item in EngineBootProbe.RunMinimal())
                 {
@@ -239,6 +241,11 @@
                 await SetStatus("initializing WebGL2 canvas...");
                 var cok = await WebGlBridge.EnsureInitAsync();
                 await SetStatus(cok ? "WebGL2 canvas initialized" : "FAILED to init WebGL2");
+
+                // Pre-create the AudioContext (suspended until the first user gesture) before the
+                // engine boot, so real audio works the instant the player interacts. The engine's
+                // own AudioManager re-applies the actual config once booted.
+                await SSMV.WebClient.Audio.WebAudioBridge.EnsureInitAsync(0.5f, false, "linear");
 
                 // 1. Fetch the content pack and place it on the browser virtual filesystem so
                 //    the engine can mount it as a content pack (MountOptions.ZipMounts).

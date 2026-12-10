@@ -7,6 +7,7 @@ using Robust.Shared.Map;
 using Robust.Shared.Maths;
 using Robust.Shared.IoC;
 using Robust.Shared.Timing;
+using Robust.Shared.Utility;
 
 namespace SSMV.WebClient.Renderer;
 
@@ -902,6 +903,43 @@ public static partial class FrameDriver
             }
             return sb.ToString();
         }
+
+    /// <summary>Runtime diagnostic: exercises the REAL browser audio path (engine AudioResource ->
+    /// WebAudioManager.LoadAudio* (NVorbis/wav managed decode on WASM) -> JS AudioBuffer -> source
+    /// start) against a named content audio file. Reports whether the managed decode and playback
+    /// chain works in-browser. Called from devtools JS.</summary>
+    [JSInvokable]
+    public static string AudioDiag(string path = "/Audio/Effects/beep1.ogg")
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append("path=").Append(path).Append("; ");
+        try
+        {
+            var cache = IoCManager.Resolve<Robust.Client.ResourceManagement.IResourceCache>();
+            var res = cache.GetResource<Robust.Client.ResourceManagement.AudioResource>(new ResPath(path));
+            var stream = res.AudioStream;
+            sb.Append($"loaded name={stream.Name} len={stream.Length.TotalSeconds:F2}s ch={stream.ChannelCount} buf={stream.BufferId}; ");
+
+            var audio = IoCManager.Resolve<Robust.Client.Audio.IAudioManager>();
+            var src = audio.CreateAudioSource(stream);
+            if (src == null)
+            {
+                sb.Append("create=FAILED(null)");
+                return sb.ToString();
+            }
+            src.Gain = 1f;
+            src.Global = true;
+            src.Pitch = 1f;
+            src.PlaybackPosition = 0;
+            src.StartPlaying();
+            sb.Append($"created={src.GetType().Name} playing={src.Playing} pos={src.PlaybackPosition:F2}");
+        }
+        catch (Exception e)
+        {
+            sb.Append(" ERR ").Append(e.GetType().Name).Append(": ").Append(e.Message);
+        }
+        return sb.ToString();
+    }
 
     // Mirrors Robust.Shared/Timing/GameLoop.Run()'s per-frame timing bookkeeping (the desktop loop).
     // The previous hand-rolled "dt * TickRate accumulator" skipped _timing.StartFrame(), never set

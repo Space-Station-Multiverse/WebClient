@@ -32,11 +32,17 @@ The webclient code is mostly AI generated and should be considered experimental 
   assemblies (see "How content code runs" below).
 - `Probe/` — `EngineBootProbe.cs` (the real engine boot driven reflectively), `EngineProbe.cs` (the
   phase-1 WASM capability probes).
+- `Audio/` — `WebAudioManager` (engine `IAudioInternal` seam backed by Web Audio: sound effects +
+  music via the normal `AudioResource`/`AudioSystem` flow), `WebAudioSource`/`WebBufferedAudioSource`,
+  and `Midi/` (`WebMidiManager` + `WebMidiRenderer` + `SmfParser`: a Web Audio soft-synth that plays
+  MIDI files / instruments through the normal `IMidiManager` interfaces). `WebAudioBridge` is the
+  C#→JS interop to `wwwroot/ssmv.audio.js` (`window.SSMVWebAudio`).
 - `Renderer/` — `ClydeWebGL` (browser `IClyde`), `WebRenderHandle` (+ screen/world drawing handles),
   `BrowserFontManager` (TTF metrics + in-browser glyph rasterization), `FrameDriver` (rAF bridge),
   `WebGlBridge`/`BrowserSocketShim`/`WebSocketTransport` (WebGL + game WebSocket interop).
 - `Tools/` — `serve.py` (serves the published app **with the required isolation headers**),
-  `make_content_pack.py` (builds the bundled content pack).
+  `make_content_pack.py` (builds the bundled content pack), `audio_smoke.py` (CDP smoke test that
+  exercises the Web Audio SFX/MIDI paths in a real browser).
 - `wwwroot/ssmv.webgl.js` — browser-side WebGL2 renderer + WebSocket client + input forwarding.
 
 ## Building & running
@@ -213,7 +219,15 @@ sampling the completed canvas for white-floor flashes.
   `WorldSpaceBelowFOV` and `WorldSpace` overlays like the desktop) are implemented. Still future work:
   soft-shadow filtering and streaming/atlas-managing the **~430 MB** texture footprint (measured; mostly
   a few large generated backdrop/atlas images) to keep GPU memory modest.
-- **Audio:** Web Audio `IAudioManager` is still a no-op seam.
+- **Audio:** implemented. The engine's audio seams are replaced with browser implementations: sound
+  effects + music play through Web Audio (`WebClient/Audio/WebAudioManager`, wired to the normal
+  `AudioResource`/`AudioSystem` flow so the same `.ogg`/`.wav` files work as on desktop), and MIDI
+  plays through a Web Audio soft-synth (`WebMidiManager`/`WebMidiRenderer` — instruments and MIDI
+  files work via the normal `IMidiManager` interfaces; timbre is an approximation of the desktop's
+  soundfont synthesis). Caveats: audio needs a first user gesture to start (browser autoplay
+  policy — resumed automatically on the first click/keypress); the Web Audio positional path uses
+  the browser's panner (≈ the OpenAL distance models, not identical); MIDI does **not** load
+  GM soundfonts. Audio SFX/MIDI paths are covered by `Tools/audio_smoke.py`.
 
 ## Known noise (non-blocking)
 

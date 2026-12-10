@@ -62,6 +62,20 @@ public static class EngineBootProbe
             deps.Register(iclydeInternalType, typeof(ClydeWebGL), overwrite: true);
             Report("Override IClyde -> ClydeWebGL", "ok");
 
+            // 0.5) Real browser audio instead of the headless no-op: sound effects + music through
+            //      Web Audio (IAudioManager / IAudioInternal) and a Web Audio soft-synth for MIDI
+            //      (IMidiManager -> WebMidiManager). Each concrete type is registered under both
+            //      interface keys so the IoC graph reuses ONE shared instance (Robust IoC dedups by
+            //      concrete type during BuildGraph), exactly like the desktop AudioManager.
+            var iAudioManagerType = typeof(Robust.Client.Audio.IAudioManager);
+            var iAudioInternalType = iAudioManagerType.Assembly
+                .GetType("Robust.Client.Audio.IAudioInternal")!;
+            deps.Register(iAudioManagerType, typeof(SSMV.WebClient.Audio.WebAudioManager), overwrite: true);
+            deps.Register(iAudioInternalType, typeof(SSMV.WebClient.Audio.WebAudioManager), overwrite: true);
+            deps.Register<Robust.Client.Audio.Midi.IMidiManager,
+                SSMV.WebClient.Audio.Midi.WebMidiManager>(overwrite: true);
+            Report("Override IAudio* -> WebAudioManager, IMidiManager -> WebMidiManager", "ok");
+
             // Discord Rich Presence's DiscordRpcClient ctor calls Process.GetCurrentProcess(), which
             // throws PlatformNotSupportedException on browser-WASM. Replace with a no-op (public
             // interface; optional integration).
@@ -314,6 +328,14 @@ public static class EngineBootProbe
             deps.Register<IClyde, ClydeWebGL>(overwrite: true);
             deps.Register(iclydeInternalType, typeof(ClydeWebGL), overwrite: true);
             deps.Register<Robust.Client.Utility.IDiscordRichPresence, NoopDiscordRichPresence>(overwrite: true);
+
+            var iAudioManagerType = typeof(Robust.Client.Audio.IAudioManager);
+            var iAudioInternalType = iAudioManagerType.Assembly
+                .GetType("Robust.Client.Audio.IAudioInternal")!;
+            deps.Register(iAudioManagerType, typeof(SSMV.WebClient.Audio.WebAudioManager), overwrite: true);
+            deps.Register(iAudioInternalType, typeof(SSMV.WebClient.Audio.WebAudioManager), overwrite: true);
+            deps.Register<Robust.Client.Audio.Midi.IMidiManager,
+                SSMV.WebClient.Audio.Midi.WebMidiManager>(overwrite: true);
 
             var ifontManagerType = typeof(IFontManager);
             var ifontManagerInternalType = ifontManagerType.Assembly

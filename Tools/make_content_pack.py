@@ -26,7 +26,10 @@ import zipfile
 CONTENT_DIRS = [
     "Prototypes",
     "Fonts",
-    "ConfigPresets",
+    # "ConfigPresets" is excluded: it is read only by the SERVER ("/ConfigPresets/*.toml" via
+    # Content.Server EntryPoint.LoadConfigPresets); no client code touches it. Matches the desktop
+    # client, which strips it too (Robust.Packaging.RobustClientPackaging.ClientIgnoredResources).
+    # "Maps" is likewise excluded (see below).
     "IgnoredPrototypes",
     "Textures",
     # "Maps" is intentionally excluded: map YAMLs are server-side only. The client never reads
@@ -48,11 +51,14 @@ TOP_FILES = [
     # registers Robust.Client in the reflection manager before serialization init (see
     # EngineBootProbe.EnsureEntitySystems), so the data definition is discovered and it loads.
     "keybinds.yml",
-    "engineCommandPerms.yml",
+    # Client-side command permissions ONLY. engineCommandPerms.yml / toolshedEngineCommandPerms.yml
+    # are read only by the SERVER (Content.Server AdminManager); the client reads just
+    # /clientCommandPerms.yml (Content.Client ClientAdminManager), so the engine-perms files are
+    # left out — matching the desktop client, which strips engineCommandPerms.yml too
+    # (Robust.Packaging.RobustClientPackaging.ClientIgnoredResources).
     "clientCommandPerms.yml",
     "mapping_actions.yml",
     "migration.yml",
-    "toolshedEngineCommandPerms.yml",
 ]
 ASSEMBLIES = [
     "Content.Client.dll",

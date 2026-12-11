@@ -105,6 +105,17 @@
             WebGlBridge.SetRuntime(JS);
             SSMV.WebClient.Audio.WebAudioBridge.SetRuntime(JS);
 
+            // The web-only main menu (Content.Client.WebMainScreen) connects through these hooks:
+            // giving it the page-derived game-server target and a way to install the browser
+            // WebSocket relay transport when the player clicks Connect. Desktop never reads them.
+            Content.Client.MainMenu.WebMenuHooks.ResolveTarget = () =>
+            {
+                var (wsUrl, host, port) = ResolveWsTarget();
+                return new Content.Client.MainMenu.WebMenuHooks.WebConnectTarget(wsUrl, host, port);
+            };
+            Content.Client.MainMenu.WebMenuHooks.InstallTransport = target =>
+                EngineBootProbe.InstallWebTransport(target.WsUrl, target.Host, target.Port);
+
             // Fast net-only test: minimal IoC boot + the REAL client NetManager initialized, with
             // the socket shimmed to the WebSocket relay, then ClientConnect. No content preload, so
             // it cycles in ~2 minutes instead of 5+.

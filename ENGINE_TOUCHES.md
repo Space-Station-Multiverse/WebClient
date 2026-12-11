@@ -16,6 +16,22 @@
 
 ## Ledger
 
+### `Robust.Shared/GameObjects/EntitySystemManager.cs` — skip broken entity systems (browser)
+- `EntitySystemManager.Initialize()` used to let ONE entity system whose type failed to construct
+  abort the ENTIRE entity-system graph: `BuildGraph()` throws, yet the half-registered `_systemTypes`
+  remain, so the first `GetEntitySystem<T>()` later throws "Attempted to resolve type ... before the
+  object graph for it has been populated" and the client never ticks. On the web this was hit by
+  `Robust.Client.Debugging.DebugRayDrawingSystem` (a DEBUG-only visual-debug system) whose type fails
+  mono-wasm AOT "VTable setup ... failed" at construction; it manifested as an all-black screen +
+  repeating `[frame] tick failed: TargetInvocationException`.
+- Fix (browser-only, behavior-preserving elsewhere): pre-flight each discovered system type with
+  `CanConstructEntitySystem` (same single-ctor / ctor-param-from-parent rules as the IoC factory) and
+  skip types that cannot construct; wrap the per-system construct+`Initialize()` in a try/catch and
+  skip failures. The extra pre-construction is gated to `OperatingSystem.IsBrowser()` so the desktop
+  does not double-construct every system at startup.
+- **Upstream?** Yes — making system construction resilient to one bad type is genuine robustness;
+  desktop behavior is unchanged.
+
 ### `Robust.Client/Graphics/Clyde/Clyde.RenderHandle.cs` — `ExtractTexture` tolerant of non-Clyde textures (browser)
 - The desktop-only helper returned `atlas.ClydeTexture!` / cast `(ClydeTexture)texture`, both of which
   explode when the renderer's textures are NOT `Clyde.ClydeTexture` instances (the browser/WebGL
@@ -181,12 +197,28 @@
   `ClydeWebGL`/`BrowserFontManager`/no-op Discord, static-bundles content modules, and (via
   `BootComplete`) gates the UI render until the boot finishes. `EngineBootProbe.EnsureSafeParallelism()`
   pins `thread.parallel_count` to 1 after every boot mode (see ParallelManager ledger entry).
+  It also replaces the audio seams with browser implementations: `WebClient/Audio/WebAudioManager`
+  (sound effects + music through Web Audio, replacing the no-op `HeadlessAudioManager`) and
+  `WebClient/Audio/Midi/WebMidiManager` (a Web Audio soft-synth, replacing the native-Fluidsynth
+  `MidiManager`). `wwwroot/ssmv.audio.js` is the browser-side Web Audio module (buffer cache,
+  positional sources, panner/listener, MIDI soft-synth) exposed as `window.SSMVWebAudio`. Content
+  loads `.ogg`/`.wav`/`.mid` files exactly as on desktop (engine `AudioResource`/`AudioSystem`/
+  `IMidiManager` interfaces), so the same sound effects, music and MIDI play in the browser. No
+  engine edits were needed — `IAudioInternal` / `IAudioManager` / `IMidiManager` / `IAudioSource`
+  are all pre-existing seams. (Audio smoke test: `WebClient/Tools/audio_smoke.py`.)
+  Packaging note: `SpaceWizards.NFluidsynth` is KEPT in the wasm bundle even though the web MIDI
+  never uses it — the engine's `ClientIoC` always registers the (unused) desktop `MidiManager`,
+  whose `NFluidsynth.Settings` field type mono must resolve at registration time, so the assembly
+  is required for type resolution exactly like the pruned TerraFX stubs (~20 KB compressed; its
+  native code is never called). Soundfonts (`*.sf2`/`.dls`, `Audio/MidiCustom/`) and `Maps/` are
+  excluded from the content pack — see `Tools/make_content_pack.py`.
 - `FrameDriver` drives the engine per-frame pipeline per rAF: `GameController.Input`/`Update`,
   ticks at the engine tick rate via `IClientGameTiming` (this is what lets `ApplyGameState` run and
   the client actually join), main-thread `ProcessPackets`, and the WebGL/WS outbound drains. The frame
   path uses **synchronous** JS interop (`WebGlBridge.FlushAsync`) so an `OnFrame` never deadlocks on an
   async JS continuation (which previously froze the frame loop and stopped inbound `OnWsMessage`
-  intake at the `InGame` transition).
+  intake at the `InGame` transition). `WebMidiManager` drives MIDI scheduling + spatial sync from the
+  main thread (no extra wasm worker, unlike the desktop Fluidsynth MIDI thread).
 - `ClydeWebGL` renders real textures/glyphs/rects, renders the engine UI (lazily creating the main
   window UI root, gated on boot completion), and drives the in-game HUD once `InGame`.
 - Transport: `BrowserSocketShim` + `WebSocketTransport` (WebSocket pipe) + the server relay; activation
@@ -233,8 +265,9 @@
 ## Planned / future engine touches (not yet done)
 
 - [ ] Browser-capable world/grid/entity rendering is web-side (`ClydeWebGL`); no engine edit expected.
-- [ ] Web Audio `IAudioManager` — web-side seam.
-- [ ] WebSocket game transport is DONE (relay + socket shim); the transport seam is upstreamable if
+- [x] Web Audio `IAudioManager` — web-side seam (implemented: `WebClient/Audio/WebAudioManager`
+      + `Midi/WebMidiManager` + `wwwroot/ssmv.audio.js`; no engine edits).
+- [x] WebSocket game transport is DONE (relay + socket shim); the transport seam is upstreamable if
       desired.
 
 ## 2026-10-15 — Gameplay-input & rendering correctness session

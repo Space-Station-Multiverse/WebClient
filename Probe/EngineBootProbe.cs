@@ -485,7 +485,20 @@ public static class EngineBootProbe
         }
         catch (Exception e)
         {
-            System.Console.WriteLine($"[boot] EnsureEntitySystems ERROR {e.GetType().Name}: {e.Message}");
+            // The esm.Initialize() failure surfaces here wrapped in TargetInvocationException;
+            // unwrap it and print the full inner stack (which names the entity-system type whose
+            // construction failed) so the browser console is actually diagnostic.
+            var inner = e;
+            while (inner is System.Reflection.TargetInvocationException && inner.InnerException != null)
+                inner = inner.InnerException;
+            if (inner is AggregateException agg && agg.InnerExceptions.Count == 1)
+                inner = agg.InnerExceptions[0];
+
+            var detail = (inner ?? e).ToString();
+            if (detail.Length > 3000)
+                detail = detail[..3000];
+            System.Console.WriteLine(
+                $"[boot] EnsureEntitySystems ERROR {inner?.GetType().Name}: {inner?.Message}\nDETAIL:\n{detail}");
         }
     }
 

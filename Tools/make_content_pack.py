@@ -2,9 +2,14 @@
 """Build a trimmed content pack for the SSMV web-client spike.
 
 The engine mounts this zip into its in-browser VFS via `MountOptions.ZipMounts`. It contains only
-what the client boot actually consumes (prototypes, fonts, a locale, configs, logo assets, and the
-content assemblies). The bulk content (Textures/, Audio/, Maps/) is intentionally excluded for the
-boot/render spike; a real deployment would stream the full officially-packaged content.
+what the client boot actually consumes (prototypes, fonts, a locale, configs, logo assets, the
+content assemblies, and the audio / textures the live game plays). Deliberately EXCLUDED because
+they are never used client-side and only bloat the download:
+
+  * `Audio/MidiCustom/` + all `.sf2`/`.dls` (soundfonts) — the web client's MIDI is a built-in
+    soft-synth (WebMidiManager); it never loads soundfonts (desktop-Fluidsynth-only).
+  * `Maps/` — map YAMLs are server-side; the client receives the world via state replication and
+    never reads /Maps/* at runtime.
 
 Usage:
     python3 Tools/make_content_pack.py <contentRoot> <destPack>
@@ -24,7 +29,10 @@ CONTENT_DIRS = [
     "ConfigPresets",
     "IgnoredPrototypes",
     "Textures",
-    "Maps",
+    # "Maps" is intentionally excluded: map YAMLs are server-side only. The client never reads
+    # /Maps/* at runtime (the world arrives via entity/state replication; the lobby/map UI uses
+    # game entities, not map files), so bundling them just bloats the download (~50 MB).
+    # "Audio" is included below — the web client plays the same sound files as desktop.
     "Audio",
     # Guidebook/document markup the client reads at runtime (e.g. /ServerInfo/Guidebook/...).
     # Without this the guidebook's first open throws FileNotFoundException and the window never
@@ -66,6 +74,18 @@ ENGINE_RESOURCE_DIRS = [
 ]
 LOCALE = "Locale/en-US"
 
+# The web client never loads soundfonts: MIDI is a built-in soft-synth (WebMidiManager) and the
+# desktop's Fluidsynth (which read these) is not shipped. Skip them so the pack doesn't carry
+# ~35 MB of pointless .sf2/.dls (the two content custom soundfonts + the engine's fallback.sf2).
+# `Audio/MidiCustom/` contains ONLY those soundfonts and their LICENSE, so it goes too.
+def _should_skip(arcpath: str) -> bool:
+    if arcpath.endswith((".sf2", ".dls")):
+        return True
+    if "/MidiCustom/" in arcpath or arcpath.startswith("Audio/MidiCustom/"):
+        return True
+    return False
+
+
 
 def main() -> int:
     if len(sys.argv) != 3:
@@ -98,6 +118,8 @@ def main() -> int:
                 for fn in filenames:
                     full = os.path.join(dirpath, fn)
                     arc = os.path.relpath(full, res).replace(os.sep, "/")
+                    if _should_skip(arc):
+                        continue
                     zf.write(full, arc)
                     count += 1
 
@@ -133,6 +155,8 @@ def main() -> int:
                     full = os.path.join(dirpath, fn)
                     arc = (dst.lstrip("/") + "/" + os.path.relpath(full, src)).replace(os.sep, "/")
                     if arc in existing:
+                        continue
+                    if _should_skip(arc):
                         continue
                     zf.write(full, arc)
                     count += 1

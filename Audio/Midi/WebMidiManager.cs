@@ -21,8 +21,8 @@ namespace SSMV.WebClient.Audio.Midi;
 /// </summary>
 internal sealed class WebMidiManager : IMidiManager
 {
-    [Dependency] private readonly Robust.Shared.Configuration.IConfigurationManager _cfg = default!;
-    [Dependency] private readonly ILogManager _logMan = default!;
+    [Dependency] private Robust.Shared.Configuration.IConfigurationManager _cfg = default!;
+    [Dependency] private ILogManager _logMan = default!;
 
     private readonly List<WebMidiRenderer> _renderers = new();
     private ISawmill _sawmill = default!;

@@ -62,6 +62,14 @@ across publishes, then runs `dotnet publish -c Release -o bin/publish`, regenera
 content pack (`wwwroot/content/contentpack.zip`, which `dotnet publish` does NOT produce —
 see `Tools/make_content_pack.py`), and verifies the boot manifest is present.
 
+> **What the web build deliberately does NOT ship** (desktop-only burdens trimmed so the download
+> stays lean): the content pack excludes soundfonts (`Audio/MidiCustom/*.sf2`, `.dls`, engine
+> `Midi/fallback.sf2` — ~35 MB, Fluidsynth-only) and `Maps/` (~50 MB, used only server-side).
+> `SpaceWizards.NFluidsynth` is KEPT in the wasm bundle: the engine's `ClientIoC` always registers
+> the (unused) desktop `MidiManager`, whose field types mono must resolve at registration time — so
+> the assembly is required for type resolution even though its native code never runs (the same
+> reason the pruned TerraFX stubs ship). It is only ~20 KB compressed. See `make_content_pack.py`.
+
 > If you only edited engine source, rebuild `Robust.Client` FIRST — the web project
 > references the engine's **prebuilt DLLs** (`RobustToolbox/bin/Client`), not project refs.
 > A running `Tools/serve.py` serves files per-request from disk, so it transparently serves

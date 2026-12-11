@@ -1020,7 +1020,7 @@ public static partial class FrameDriver
                 }
                 catch (Exception e)
                 {
-                    System.Console.WriteLine($"[frame] tick failed: {e.GetType().Name}: {e.Message}");
+                    RecordFrameError("tick", e);
                 }
 
                 timing.CurTick = new GameTick(timing.CurTick.Value + 1);
@@ -1056,4 +1056,97 @@ public static partial class FrameDriver
 
     private static int _diagFrames;
     private static int _lightProbeFrames;
+
+    // ---- frame error diagnostics ----
+    // The per-frame catch blocks used to log only the OUTER message (TargetInvocationException
+    // wraps the real exception), which made runtime failures undiagnosable ("Arg_TargetInvocationException").
+    // Unwrap + record the real exception here so GetFrameErrors() can report it (and so the log line
+    // is actually useful).
+
+    private sealed class FrameError
+    {
+        public required string Stage;
+        public required string Type;
+        public required string Message;
+        public string? Stack;
+        public int Count;
+    }
+
+    private static readonly Queue<FrameError> s_frameErrors = new();
+    private const int MaxFrameErrors = 24;
+
+    private static void RecordFrameError(string stage, Exception e)
+    {
+        // unwrap reflection/invocation wrappers to the real exception
+        var inner = e;
+        while (inner is System.Reflection.TargetInvocationException && inner.InnerException != null)
+            inner = inner.InnerException;
+        if (inner is AggregateException agg && agg.InnerExceptions.Count == 1)
+            inner = agg.InnerExceptions[0];
+
+        FrameError? existing = null;
+        lock (s_frameErrors)
+        {
+            foreach (var f in s_frameErrors)
+            {
+                if (f.Stage == stage && f.Type == inner.GetType().FullName && f.Message == inner.Message)
+                {
+                    existing = f;
+                    break;
+                }
+            }
+            if (existing != null)
+            {
+                existing.Count++;
+            }
+            else
+            {
+                if (s_frameErrors.Count >= MaxFrameErrors)
+                    s_frameErrors.Dequeue();
+                s_frameErrors.Enqueue(new FrameError
+                {
+                    Stage = stage,
+                    Type = inner.GetType().FullName ?? inner.GetType().Name,
+                    Message = inner.Message ?? "<no message>",
+                    Stack = inner.StackTrace,
+                    Count = 1,
+                });
+            }
+        }
+
+        // Log with the real detail: type + message + the top of the true stack (the SD frame loop
+        // swallows these and they are the ONLY evidence of a runtime failure).
+        var top = inner.StackTrace;
+        if (top == null)
+            top = "<no stack>";
+        else
+        {
+            var lines = top.Split('\n');
+            top = string.Join('\n', lines.Take(Math.Min(lines.Length, 8)));
+        }
+        System.Console.WriteLine($"[frame] {stage} failed: [{inner.GetType().FullName}] {inner.Message}\n{top}");
+    }
+
+    /// <summary>Runtime diagnostic: the last frame-loop failures with the REAL (inner) exception
+    /// type/message/stack + occurrence count. Called from devtools JS.</summary>
+    [JSInvokable]
+    public static string GetFrameErrors()
+    {
+        lock (s_frameErrors)
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (var f in s_frameErrors)
+            {
+                sb.Append($"[{f.Stage}] x{f.Count} {f.Type}: {f.Message}");
+                if (f.Stack != null)
+                {
+                    var lines = f.Stack.Split('\n');
+                    foreach (var line in lines.Take(Math.Min(lines.Length, 5)))
+                        sb.Append("\n  ").Append(line.Trim());
+                }
+                sb.Append("\n");
+            }
+            return sb.Length == 0 ? "no-frame-errors" : sb.ToString();
+        }
+    }
 }

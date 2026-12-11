@@ -28,8 +28,8 @@ namespace SSMV.WebClient.Audio;
 /// </summary>
 internal sealed class WebAudioManager : IAudioInternal
 {
-    [Dependency] private readonly Robust.Shared.Configuration.IConfigurationManager _cfg = default!;
-    [Dependency] private readonly ILogManager _logMan = default!;
+    [Dependency] private Robust.Shared.Configuration.IConfigurationManager _cfg = default!;
+    [Dependency] private ILogManager _logMan = default!;
 
     private ISawmill _sawmill = default!;
 

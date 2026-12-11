@@ -26,6 +26,10 @@ import zipfile
 CONTENT_DIRS = [
     "Prototypes",
     "Fonts",
+    # Changelog YAMLs are read by the CLIENT (Content.Client ChangelogManager reads /Changelog/*.yml);
+    # without them the in-game changelog opens empty (and Content.Client's ChangelogWindow popped an
+    # ArgumentOutOfRangeException on the empty tab list). Desktop ships them; so must the web pack.
+    "Changelog",
     # "ConfigPresets" is excluded: it is read only by the SERVER ("/ConfigPresets/*.toml" via
     # Content.Server EntryPoint.LoadConfigPresets); no client code touches it. Matches the desktop
     # client, which strips it too (Robust.Packaging.RobustClientPackaging.ClientIgnoredResources).

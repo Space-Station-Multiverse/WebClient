@@ -459,12 +459,17 @@ namespace Robust.Client.Graphics.Clyde
             // A pending world texture batch must draw before this effect (stream order), and the
             // effect itself must never be multiplied by the world lightmap (it is an immediate GL
             // draw on the JS side, outside the batched tex program).
+            // NOTE: (a,b,d,c) — corners MUST go to the JS in the engine's "Z" order
+            // (TL,TR,BL,BR — p0-p1 / p2-p3 the two parallel edges); the JS triangulates
+            // (p0,p1,p2)(p1,p3,p2). Passing the sequential order here rendered only 3/4 of the
+            // vignette: the left wedge triangle was missing (same bowtie artifact as the
+            // scrollbar fills).
             SSMV.WebClient.Renderer.WebGlBridge.FlushWorldBatch();
             WebGlBridge.CmdCmask(
                 _clyde.Px(a.X), _clyde.Py(a.Y),
                 _clyde.Px(b.X), _clyde.Py(b.Y),
-                _clyde.Px(c.X), _clyde.Py(c.Y),
                 _clyde.Px(d.X), _clyde.Py(d.Y),
+                _clyde.Px(c.X), _clyde.Py(c.Y),
                 color.X, color.Y, color.Z,
                 time, innerRadius, innerMaxRadius, outerRadius, outerMaxRadius, alphaOuter);
         }

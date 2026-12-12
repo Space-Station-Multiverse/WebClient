@@ -638,6 +638,21 @@ public static partial class FrameDriver
                 CollectWindowInfo(sb, child, depth + 1);
         }
 
+        /// <summary>Runtime diagnostic: the tile pass's camera box + per-tile cull stats for the last
+        /// rendered frame (see ClydeWebGL.RecordTileCullDiag). Used to chase missing edge tile columns.</summary>
+        [JSInvokable]
+        public static string GetTileCullDiag()
+        {
+            try
+            {
+                return Robust.Client.Graphics.Clyde.ClydeWebGL.TileCullDiag;
+            }
+            catch (Exception e)
+            {
+                return $"ERR {e.GetType().Name}: {e.Message}";
+            }
+        }
+
         /// <summary>Runtime diagnostic: the local player's entity uid, prototype id, and world position
         /// (for aligning the desktop A/B via the `tp &lt;x&gt; &lt;y&gt;` console command).</summary>
         [JSInvokable]

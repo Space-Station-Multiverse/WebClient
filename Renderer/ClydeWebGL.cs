@@ -147,6 +147,7 @@ namespace Robust.Client.Graphics.Clyde
         // That hook emits grid tiles + entity sprites as WebGL commands in the world handle's
         // coordinate space; this transform projects world meters -> absolute screen pixels.
         private Matrix3x2 _worldToPixel = Matrix3x2.Identity;
+        private bool _worldToPixelValid;
         private List<Entity<MapGridComponent>> _worldGrids = new();
         private bool _worldErrorLogged;
 
@@ -1047,6 +1048,30 @@ namespace Robust.Client.Graphics.Clyde
         /// tradeoffs are documented in PERF.md.</summary>
         internal static bool TileCacheEnabled { get; set; } = false;
 
+        // ---- tile cull diagnostics (GetTileCullDiag) ----
+        // Records the last world pass's camera box + per-tile cull stats so edge-column culling
+        // bugs can be diagnosed live from JS without a native debugger.
+        internal static string TileCullDiag = "no-frame";
+
+        private void RecordTileCullDiag(Viewport vp, IEye eye, Box2 worldAABB, bool usedControlMatrix)
+        {
+            TileCullDiag =
+                $"screen={ScreenSize} vpSize={vp.Size} renderScale={vp.RenderScale} " +
+                $"eyePos=({eye.Position.Position.X:F2},{eye.Position.Position.Y:F2}) " +
+                $"eyeOffset=({eye.Offset.X:F2},{eye.Offset.Y:F2}) zoom=({eye.Zoom.X:F2},{eye.Zoom.Y:F2}) " +
+                $"aabb=({worldAABB.Left:F2},{worldAABB.Bottom:F2})..({worldAABB.Right:F2},{worldAABB.Top:F2}) " +
+                $"ctrlMatrix={usedControlMatrix} tilesEmitted={_diagTilesEmitted} tilesCulled={_diagTilesCulled} " +
+                $"emittedTileX=[{_diagMinTileX:F1},{_diagMaxTileX:F1}] emittedPxX=[{_diagMinPxX:F0},{_diagMaxPxX:F0}]";
+        }
+
+        private int _diagTilesEmitted;
+        private int _diagTilesCulled;
+        private float _diagMinTileX = float.MaxValue;
+        private float _diagMaxTileX = float.MinValue;
+        private float _diagMinPxX = float.MaxValue;
+        private float _diagMaxPxX = float.MinValue;
+        private bool _diagUsedControlMatrix;
+
         private void GatherLights(IEye eye, Vector2 aabbCenter, Vector2 aabbSize)
         {
             _pointLights.Clear();
@@ -1172,8 +1197,7 @@ namespace Robust.Client.Graphics.Clyde
             var mapId = eye.Position.MapId;
             var mapUid = _mapSys.GetMapOrInvalid(mapId);
             var size = vp.Size;
-            var aabb = Box2.CenteredAround(eye.Position.Position + eye.Offset,
-                new Vector2(size.X, size.Y) / vp.RenderScale / EyeManager.PixelsPerMeter * eye.Zoom);
+            var aabb = CalcWorldAABB(vp, eye);
             var worldBounds = new Box2Rotated(aabb, -eye.Rotation, aabb.Center);
             var bounds = new UIBox2i(default, size);
 
@@ -1369,6 +1393,7 @@ namespace Robust.Client.Graphics.Clyde
                     _worldToPixel = worldToLocal * viewportControl.GetLocalToScreenMatrix();
                     usedControlMatrix = true;
                 }
+                _diagUsedControlMatrix = usedControlMatrix;
             }
             catch
             {
@@ -1381,6 +1406,7 @@ namespace Robust.Client.Graphics.Clyde
                     ScreenSize.Y / (float)vp.Size.Y);
                 _worldToPixel = worldToLocal * Matrix3x2.CreateScale(canvasScale.X, canvasScale.Y);
             }
+            _worldToPixelValid = true;
 
             // The entity replay cache stores NDC quads that are only valid for this exact projection;
             // bump the version ONLY when the projection actually changed (camera movement, eye
@@ -1688,10 +1714,42 @@ namespace Robust.Client.Graphics.Clyde
         }
 
         /// <summary>World-space AABB visible through the given viewport (desktop GetAABB).</summary>
-        private static Box2 CalcWorldAABB(Viewport vp, IEye eye)
+        private static Box2 CalcViewportWorldAABB(Viewport vp, IEye eye)
         {
             return Box2.CenteredAround(eye.Position.Position + eye.Offset,
                 (Vector2)vp.Size / vp.RenderScale / (float)EyeManager.PixelsPerMeter * eye.Zoom);
+        }
+
+        /// <summary>World-space AABB covering everything the canvas can currently show. The engine
+        /// viewport's own box (<see cref="CalcViewportWorldAABB"/>) only covers the viewport's
+        /// render-target area, but the web world pass projects world coordinates through the
+        /// viewport control's letterbox/scale matrix straight onto the window canvas, so the canvas
+        /// can show MORE world than the viewport box when the control scales the viewport down or
+        /// letterboxes it (e.g. the 1080p 2x NN snap renders at 64 px/m across a 1920 px canvas —
+        /// ~30 m visible vs the 21 m viewport box). Culling against the viewport box alone left the
+        /// outer tile columns unrendered at the left/right screen edges (they popped in and out as
+        /// the player moved). Union the viewport box with the canvas corners inverse-projected
+        /// through the live world→pixel matrix; the union stays conservative for eye rotation
+        /// (a rotated canvas rect maps to a larger AABB).</summary>
+        private Box2 CalcWorldAABB(Viewport vp, IEye eye)
+        {
+            var aabb = CalcViewportWorldAABB(vp, eye);
+            if (_worldToPixelValid && Matrix3x2.Invert(_worldToPixel, out var pixelToWorld))
+            {
+                foreach (var corner in new[]
+                         {
+                             new Vector2(0, 0),
+                             new Vector2(ScreenSize.X, 0),
+                             new Vector2(0, ScreenSize.Y),
+                             new Vector2(ScreenSize.X, ScreenSize.Y),
+                         })
+                {
+                    aabb = aabb.Union(new Box2(Vector2.Transform(corner, pixelToWorld),
+                        Vector2.Transform(corner, pixelToWorld)));
+                }
+            }
+
+            return aabb;
         }
 
         private void DrawWorldGrids(Viewport vp, IEye eye)
@@ -1732,6 +1790,14 @@ namespace Robust.Client.Graphics.Clyde
                 return;
 
             var worldAABB = CalcWorldAABB(vp, eye).Enlarged(1);
+
+            _diagTilesEmitted = 0;
+            _diagTilesCulled = 0;
+            _diagMinTileX = float.MaxValue;
+            _diagMaxTileX = float.MinValue;
+            _diagMinPxX = float.MaxValue;
+            _diagMaxPxX = float.MinValue;
+            RecordTileCullDiag(vp, eye, worldAABB, _diagUsedControlMatrix);
 
             // Cached tile layer (only on the FBO-lighting path where tile colours are constant):
             // when the camera hasn't moved and the refresh interval hasn't elapsed, skip the whole
@@ -1822,6 +1888,8 @@ namespace Robust.Client.Graphics.Clyde
                 }
             }
 
+            RecordTileCullDiag(vp, eye, worldAABB, _diagUsedControlMatrix);
+
             if (_cacheTiles)
             {
                 SSMV.WebClient.Renderer.WebGlBridge.CmdTileUpload(atlasId, _tileCacheVerts);
@@ -1907,12 +1975,24 @@ namespace Robust.Client.Graphics.Clyde
             // Conservative point-cull against the camera box so off-screen tiles cost nothing.
             if (sw.X > worldAABB.Right || se.X < worldAABB.Left ||
                 sw.Y > worldAABB.Top || nw.Y < worldAABB.Bottom)
+            {
+                _diagTilesCulled++;
                 return;
+            }
+
+            _diagTilesEmitted++;
+            if (tileX < _diagMinTileX) _diagMinTileX = tileX;
+            if (tileX + 1 > _diagMaxTileX) _diagMaxTileX = tileX + 1;
 
             var p0 = Vector2.Transform(sw, _worldToPixel);
             var p1 = Vector2.Transform(se, _worldToPixel);
             var p2 = Vector2.Transform(nw, _worldToPixel);
             var p3 = Vector2.Transform(ne, _worldToPixel);
+
+            var pxMin = MathF.Min(MathF.Min(p0.X, p1.X), MathF.Min(p2.X, p3.X));
+            var pxMax = MathF.Max(MathF.Max(p0.X, p1.X), MathF.Max(p2.X, p3.X));
+            if (pxMin < _diagMinPxX) _diagMinPxX = pxMin;
+            if (pxMax > _diagMaxPxX) _diagMaxPxX = pxMax;
 
             var tileLight = LightAt((sw + ne) * 0.5f);
 

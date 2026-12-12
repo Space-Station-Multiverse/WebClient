@@ -3,6 +3,7 @@ using Microsoft.JSInterop;
 using Robust.Client.GameStates;
 using Robust.Client.Graphics.Clyde;
 using Robust.Client.Input;
+using Robust.Client.State;
 using Robust.Shared.Map;
 using Robust.Shared.Maths;
 using Robust.Shared.IoC;
@@ -503,8 +504,88 @@ public static partial class FrameDriver
         return sb.ToString();
     }
 
-    /// <summary>Runtime diagnostic: the control at a screen position + its stylebox type/colors,
-    /// used to find why some UI buttons render with white backgrounds.</summary>
+        /// <summary>Runtime diagnostic: runs the real world-click pipeline for a screen point
+        /// (UI hit test → ScreenToMap → clickable entity) so click-registration problems can be
+        /// diagnosed from the browser.</summary>
+        [JSInvokable]
+        public static async Task<string> GetClickDiagAsync(double x, double y)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var ui = IoCManager.Resolve<Robust.Client.UserInterface.IUserInterfaceManagerInternal>();
+                var scr = new Robust.Shared.Map.ScreenCoordinates(
+                    new System.Numerics.Vector2((float)x, (float)y), new WindowId(1));
+                var control = ui.MouseGetControl(scr);
+                sb.Append($"control={control?.GetType().Name ?? "none"}");
+                if (control is Robust.Client.UserInterface.CustomControls.IViewportControl vp)
+                {
+                    var map = vp.ScreenToMap(scr.Position);
+                    sb.Append($" map=({map.Position.X:F3},{map.Position.Y:F3}) mapId={map.MapId}");
+                    if (IoCManager.Resolve<IStateManager>().CurrentState is Content.Client.Gameplay.GameplayStateBase gps)
+                    {
+                        var ent = gps.GetClickedEntity(map);
+                        sb.Append($" entity={(ent?.ToString() ?? "none")}");
+                    }
+                }
+                else
+                {
+                    sb.Append(" (not a viewport control)");
+                }
+
+                await Task.CompletedTask;
+            }
+            catch (Exception e)
+            {
+                sb.Append(" ERR ").Append(e.GetType().Name).Append(": ").Append(e.Message);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Runtime diagnostic: the control at a screen position + its stylebox type/colors,
+        /// used to find why some UI buttons render with white backgrounds.</summary>
+        [JSInvokable]
+        public static string GetUiHitDiag(double x, double y)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var ui = IoCManager.Resolve<Robust.Client.UserInterface.IUserInterfaceManagerInternal>();
+                var pos = new System.Numerics.Vector2((float)x, (float)y);
+                var scr = new Robust.Shared.Map.ScreenCoordinates(pos, new WindowId(1));
+                sb.Append($"roots=");
+                foreach (var root in ui.AllRoots)
+                {
+                    sb.Append($"{root.GetType().Name}@{root.GlobalPixelPosition}x{root.PixelSize},");
+                }
+                sb.Append("; tree-at-point:");
+                DumpHitTree(sb, ui.RootControl, pos, 0);
+                sb.Append($"; mouseGet={ui.MouseGetControl(scr)?.GetType().Name ?? "none"}");
+            }
+            catch (Exception e)
+            {
+                sb.Append(" ERR ").Append(e.GetType().Name).Append(": ").Append(e.Message);
+            }
+            return sb.ToString();
+        }
+
+        private static void DumpHitTree(System.Text.StringBuilder sb, Robust.Client.UserInterface.Control? c,
+            System.Numerics.Vector2 pos, int depth)
+        {
+            if (c == null || depth > 5)
+                return;
+
+            var rect = c.GlobalPixelRect;
+            var contains = rect.Contains((Robust.Shared.Maths.Vector2i)pos);
+            sb.Append($" [{depth}]{c.GetType().Name}({c.Name}) rect={rect} vis={c.Visible} mf={c.MouseFilter}" +
+                      (contains ? " <HIT>" : ""));
+
+            foreach (var child in c.Children)
+                DumpHitTree(sb, child, pos, depth + 1);
+        }
+
+        /// <summary>Runtime diagnostic: the control at a screen position + its stylebox type/colors,
+        /// used to find why some UI buttons render with white backgrounds.</summary>
         [JSInvokable]
         public static string GetControlDiag(double x, double y)
         {

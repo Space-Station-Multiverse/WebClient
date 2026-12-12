@@ -49,6 +49,7 @@
     let lightProgram = null;
     let shadowProgram = null;
     let blurProgram = null;
+    let cmaskProgram = null;
     const textures = {};   // id -> { tex, w, h }
     let nextTexId = 1;
     let frameCount = 0;
@@ -61,6 +62,8 @@
     let uLightColorLoc = null, uLightFalloffLoc = null, uLightRangeLoc = null, uLightCurveLoc = null;
     let uBlurTexLoc = null, uBlurTexelLoc = null, uBlurDirLoc = null;
     let uMaskTexLoc = null, uMaskOnLoc = null, uMaskRotLoc = null;
+    let uCmaskColorLoc = null, uCmaskTimeLoc = null, uCmaskInnerLoc = null, uCmaskInnerMaxLoc = null;
+    let uCmaskOuterLoc = null, uCmaskOuterMaxLoc = null, uCmaskAlphaOuterLoc = null, uCmaskScreenSizeLoc = null;
 
     // ---- batching state ----
     // Interleaved vertex arrays. solid: [x,y,r,g,b,a] (6/vert). tex: [x,y,u,v,r,g,b,a] (8/vert).
@@ -224,6 +227,40 @@
         out vec4 fragColor;
         void main() { fragColor = vec4(0.0); }`;
 
+    // GradientCircleMask (mirror of Resources/Textures/Shaders/gradient_circle_mask.swsl): the
+    // DamageOverlay's red/oxygen/crit vignette. Per-pixel radial alpha from the screen centre;
+    // inner circle fully transparent, outer circle at darknessAlphaOuter, linear ramp between.
+    const cmaskVertSrc = `#version 300 es
+        layout(location = 0) in vec2 aPos;
+        void main() { gl_Position = vec4(aPos, 0.0, 1.0); }`;
+    const cmaskFragSrc = `#version 300 es
+        precision highp float;
+        uniform vec3 uColor;
+        uniform float uTime;
+        uniform float uInner;
+        uniform float uInnerMax;
+        uniform float uOuter;
+        uniform float uOuterMax;
+        uniform float uAlphaOuter;
+        uniform vec2 uScreenSize;
+        out vec4 fragColor;
+        void main() {
+            vec2 center = uScreenSize * 0.5;
+            float dist = length(gl_FragCoord.xy - center);
+            float innerRadius = mix(uInner, uInnerMax, uTime);
+            float outerRadius = mix(uOuter, uOuterMax, uTime);
+            float alpha;
+            if (dist > outerRadius) {
+                alpha = uAlphaOuter;
+            } else if (dist < innerRadius) {
+                alpha = 0.0;
+            } else {
+                float ratio = (dist - innerRadius) / max(outerRadius - innerRadius, 0.0001);
+                alpha = uAlphaOuter * ratio;
+            }
+            fragColor = vec4(uColor, alpha);
+        }`;
+
     function compileShader(type, src) {
         const sh = gl.createShader(type);
         gl.shaderSource(sh, src);
@@ -283,6 +320,9 @@
         blurProgram = buildProgram(
             compileShader(gl.VERTEX_SHADER, blurVertSrc),
             compileShader(gl.FRAGMENT_SHADER, blurFragSrc));
+        cmaskProgram = buildProgram(
+            compileShader(gl.VERTEX_SHADER, cmaskVertSrc),
+            compileShader(gl.FRAGMENT_SHADER, cmaskFragSrc));
 
         // Cache uniform locations.
         uLightColorLoc = getUniform(lightProgram, "uColor");
@@ -299,6 +339,14 @@
         uBlurTexLoc = getUniform(blurProgram, "uTex");
         uBlurTexelLoc = getUniform(blurProgram, "uTexel");
         uBlurDirLoc = getUniform(blurProgram, "uDir");
+        uCmaskColorLoc = getUniform(cmaskProgram, "uColor");
+        uCmaskTimeLoc = getUniform(cmaskProgram, "uTime");
+        uCmaskInnerLoc = getUniform(cmaskProgram, "uInner");
+        uCmaskInnerMaxLoc = getUniform(cmaskProgram, "uInnerMax");
+        uCmaskOuterLoc = getUniform(cmaskProgram, "uOuter");
+        uCmaskOuterMaxLoc = getUniform(cmaskProgram, "uOuterMax");
+        uCmaskAlphaOuterLoc = getUniform(cmaskProgram, "uAlphaOuter");
+        uCmaskScreenSizeLoc = getUniform(cmaskProgram, "uScreenSize");
 
         // persistent VBOs for batching (one per format; contents replaced per flush)
         gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -426,6 +474,7 @@
 
     // Lazily created, so old contexts / tests don't pay if never used.
     let lazySolidVao = null, lazySolidVbo = null, lazyTexVao = null, lazyTexVbo = null, lazyLightVao = null, lazyLightVbo = null, lazyShadowVao = null, lazyShadowVbo = null, lazyBlurVao = null, lazyBlurVbo = null;
+    let lazyCmaskVao = null, lazyCmaskVbo = null;
     // Persistent tile-layer instance geometry (uploaded rarely, re-drawn per frame).
     let tileVbo = null, tileVao = null, tileVertCount = 0, tileAtlasTex = 0;
     function getSolidVao() {
@@ -1135,6 +1184,22 @@
         return lazyShadowVbo;
     }
 
+    // GradientCircleMask quad: positions only (vec2).
+    function getCmaskVao() {
+        if (!lazyCmaskVao) {
+            lazyCmaskVao = gl.createVertexArray();
+            gl.bindVertexArray(lazyCmaskVao);
+            gl.bindBuffer(gl.ARRAY_BUFFER, getCmaskVbo());
+            gl.enableVertexAttribArray(0);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+        }
+        return lazyCmaskVao;
+    }
+    function getCmaskVbo() {
+        if (!lazyCmaskVbo) lazyCmaskVbo = gl.createBuffer();
+        return lazyCmaskVbo;
+    }
+
     // ---- cached tile layer (instance geometry; rebuilt only when the camera moves / on refresh) ----
     function getTileVao() {
         if (!tileVao) {
@@ -1289,8 +1354,11 @@
         gl.bindTexture(gl.TEXTURE_2D, t);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        // NEAREST matches the desktop renderer (pixel-art sprites/tiles). LINEAR blurred every
+        // texture when the camera was zoomed and bled adjacent atlas cells into each other (the
+        // thin line drawn over character heads at max zoom).
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     }
@@ -1324,8 +1392,8 @@
 
     // ---- binary command parsing (batched) ----
     // Bytes per opcode (0 = no args); used to guarantee forward progress if a case throws.
-    // 17 (csb) is var-length; 18-20 (ui cache ops) carry no args.
-    const OP_ARGS_BYTES = [0, 16, 0, 32, 52, 84, 48, 16, 0, 12, 52, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0];
+    // 17 (csb) is var-length; 18-20 (ui cache ops) carry no args; 21 (cmask) carries 17 floats.
+    const OP_ARGS_BYTES = [0, 16, 0, 32, 52, 84, 48, 16, 0, 12, 52, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 68];
 
     // Per-frame diagnostic counters (exposed via getFrameStats for the perf harness).
     let statDrawCalls = 0, statBatched = 0, statOpaque = 0;
@@ -1595,6 +1663,37 @@
                     case 20: // "uicabl": blit the cached chrome over the main framebuffer
                         uiCacheBlit();
                         break;
+                    case 21: { // "cmask": GradientCircleMask vignette (DamageOverlay)
+                        flushBatch();
+                        const ca = [dv.getFloat32(off, true), dv.getFloat32(off + 4, true)];
+                        const cb = [dv.getFloat32(off + 8, true), dv.getFloat32(off + 12, true)];
+                        const cc = [dv.getFloat32(off + 16, true), dv.getFloat32(off + 20, true)];
+                        const cd = [dv.getFloat32(off + 24, true), dv.getFloat32(off + 28, true)];
+                        const cr = dv.getFloat32(off + 32, true), cg = dv.getFloat32(off + 36, true), cb2 = dv.getFloat32(off + 40, true);
+                        const ct = dv.getFloat32(off + 44, true);
+                        const ci = dv.getFloat32(off + 48, true), cim = dv.getFloat32(off + 52, true);
+                        const co = dv.getFloat32(off + 56, true), com = dv.getFloat32(off + 60, true);
+                        const cao = dv.getFloat32(off + 64, true);
+                        gl.useProgram(cmaskProgram);
+                        gl.bindVertexArray(getCmaskVao());
+                        gl.bindBuffer(gl.ARRAY_BUFFER, getCmaskVbo());
+                        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+                            ca[0], ca[1], cb[0], cb[1], cc[0], cc[1],
+                            cb[0], cb[1], cd[0], cd[1], cc[0], cc[1],
+                        ]), gl.DYNAMIC_DRAW);
+                        gl.uniform3f(uCmaskColorLoc, cr, cg, cb2);
+                        gl.uniform1f(uCmaskTimeLoc, ct);
+                        gl.uniform1f(uCmaskInnerLoc, ci);
+                        gl.uniform1f(uCmaskInnerMaxLoc, cim);
+                        gl.uniform1f(uCmaskOuterLoc, co);
+                        gl.uniform1f(uCmaskOuterMaxLoc, com);
+                        gl.uniform1f(uCmaskAlphaOuterLoc, cao);
+                        gl.uniform2f(uCmaskScreenSizeLoc, canvas.width, canvas.height);
+                        gl.drawArrays(gl.TRIANGLES, 0, 6);
+                        statDrawCalls++;
+                        off += 68;
+                        break;
+                    }
                     default:
                         console.warn("SSMVWebGL: unknown binary op " + op);
                         // Unknown op: skip its args blob based on the table so we never wedge the loop.

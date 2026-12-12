@@ -206,8 +206,15 @@ namespace Robust.Client.Graphics.Clyde
 
         public ShaderInstance InstanceShader(ShaderSourceResource handle, bool? light = null, ShaderBlendMode? blend = null)
         {
-            return new DummyShaderInstance();
+            // Remember which prototype each instance came from: content draws with shader instances
+            // as markers (e.g. the DamageOverlay's GradientCircleMask) and the drawing handles need
+            // the shader NAME to emulate its behaviour in the browser renderer.
+            _shaderNames.TryGetValue(handle.ClydeHandle.Value, out var name);
+            return new WebShaderInstance(name ?? handle.ClydeHandle.Value.ToString());
         }
+
+        /// <summary>Shader source path by ClydeHandle (see <see cref="LoadShader"/>).</summary>
+        private readonly Dictionary<long, string> _shaderNames = new();
 
         public ClydeWebGL()
         {
@@ -330,8 +337,24 @@ namespace Robust.Client.Graphics.Clyde
 
                 if (!TryGetTextureId(texture, out id))
                     return false;
-                u0 = v0 = 0f;
-                u1 = v1 = 1f;
+                u0 = 0f;
+                u1 = 1f;
+                if (worldSpace)
+                {
+                    // Textures are uploaded with UNPACK_FLIP_Y (image top at v=1). The desktop maps
+                    // the world quad's top edge to the image top; atlas textures already do this via
+                    // NormalizedSubRegion (n.Top = image top). A FULL texture must therefore sample
+                    // v=1 at the quad top — the old 0..1 mapping put the image BOTTOM at the quad
+                    // top, vertically flipping every plain (non-atlas) texture drawn through the
+                    // world handle (e.g. the Harm/Scream action icons, parallax layers).
+                    v0 = 1f;
+                    v1 = 0f;
+                }
+                else
+                {
+                    v0 = 0f;
+                    v1 = 1f;
+                }
                 return true;
             }
 
@@ -375,9 +398,19 @@ namespace Robust.Client.Graphics.Clyde
                 return false;
 
             u0 = (float)sub.Left / texture.Width;
-            v0 = (float)sub.Top / texture.Height;
             u1 = (float)sub.Right / texture.Width;
-            v1 = (float)sub.Bottom / texture.Height;
+            if (worldSpace)
+            {
+                // Same UNPACK_FLIP_Y convention as the full-texture path above: `sub` is y-down
+                // (image top = sub.Top), GL v is y-up with image top at v=1.
+                v0 = 1f - (float)sub.Top / texture.Height;
+                v1 = 1f - (float)sub.Bottom / texture.Height;
+            }
+            else
+            {
+                v0 = (float)sub.Top / texture.Height;
+                v1 = (float)sub.Bottom / texture.Height;
+            }
             return true;
         }
 
@@ -403,8 +436,8 @@ namespace Robust.Client.Graphics.Clyde
 
         // ---- Command emission (screen space, top-left pixel origin, y-down) ----
 
-        private float Py(float y) => 1 - y / (float)ScreenSize.Y * 2f;
-        private float Px(float x) => x / (float)ScreenSize.X * 2f - 1f;
+        internal float Py(float y) => 1 - y / (float)ScreenSize.Y * 2f;
+        internal float Px(float x) => x / (float)ScreenSize.X * 2f - 1f;
 
         internal void EmitScreenRect(Vector2 a, Vector2 b, Vector2 c, Vector2 d, Color color)
         {
@@ -2476,8 +2509,15 @@ namespace Robust.Client.Graphics.Clyde
 
         public ClydeHandle LoadShader(ParsedShader shader, string? name = null, Dictionary<string, string>? defines = null)
         {
-            return default;
+            // Allocate a real handle and remember the source path, so InstanceShader can tag the
+            // instances it creates with the shader name (e.g. ".../gradient_circle_mask.swsl").
+            var handle = new ClydeHandle(_nextShaderHandle++);
+            if (!string.IsNullOrEmpty(name))
+                _shaderNames[handle.Value] = name;
+            return handle;
         }
+
+        private long _nextShaderHandle = 1;
 
         public void ReloadShader(ClydeHandle handle, ParsedShader newShader)
         {
@@ -2629,6 +2669,105 @@ namespace Robust.Client.Graphics.Clyde
             public override Color GetPixel(int x, int y)
             {
                 return Color.Black;
+            }
+        }
+
+        /// <summary>
+        ///     A web shader instance: remembers which shader prototype it was created from (by
+        ///     source path) and stores set parameters. Most shaders are still no-ops in the browser
+        ///     renderer, but the drawing handles check the name to emulate specific effects (e.g.
+        ///     the DamageOverlay's GradientCircleMask vignette) instead of drawing the raw
+        ///     unshaded rect the shader was supposed to replace.
+        /// </summary>
+        internal sealed class WebShaderInstance : ShaderInstance
+        {
+            /// <summary>Shader source path (e.g. "/Textures/Shaders/gradient_circle_mask.swsl"), or null when unknown.</summary>
+            public string? ShaderName { get; }
+
+            private readonly Dictionary<string, object> _params = new();
+
+            public WebShaderInstance(string? shaderName)
+            {
+                ShaderName = shaderName;
+            }
+
+            private WebShaderInstance(string? shaderName, Dictionary<string, object> params_)
+            {
+                ShaderName = shaderName;
+                _params = params_;
+            }
+
+            public bool TryGetFloat(string name, out float value)
+            {
+                if (_params.TryGetValue(name, out var v) && v is float f)
+                {
+                    value = f;
+                    return true;
+                }
+                value = 0f;
+                return false;
+            }
+
+            public bool TryGetColor(string name, out Vector3 value)
+            {
+                if (_params.TryGetValue(name, out var v))
+                {
+                    if (v is Vector3 v3)
+                    {
+                        value = v3;
+                        return true;
+                    }
+                    if (v is Color c)
+                    {
+                        value = new Vector3(c.R, c.G, c.B);
+                        return true;
+                    }
+                }
+                value = Vector3.One;
+                return false;
+            }
+
+            private protected override ShaderInstance DuplicateImpl()
+            {
+                return new WebShaderInstance(ShaderName, new Dictionary<string, object>(_params));
+            }
+
+            private protected override void SetParameterImpl(string name, float value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, float[] value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, Vector2 value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, Vector2[] value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, Vector3 value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, Vector4 value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, Color value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, Color[] value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, int value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, Vector2i value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, bool value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, bool[] value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, in Matrix3x2 value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, in Matrix4x4 value) => _params[name] = value;
+
+            private protected override void SetParameterImpl(string name, Texture value) => _params[name] = value;
+
+            private protected override void SetStencilImpl(StencilParameters value)
+            {
+            }
+
+            public override void Dispose()
+            {
             }
         }
 

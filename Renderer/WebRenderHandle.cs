@@ -155,7 +155,12 @@ namespace Robust.Client.Graphics.Clyde
 
             if (filled)
             {
-                _clyde.EmitScreenRect(a, b, c, d, color);
+                // Corners MUST be passed in the engine's "Z" order (TL,TR,BL,BR — p0-p1 / p2-p3 the
+                // two parallel edges) because the JS renderer triangulates (p0,p1,p2)(p1,p3,p2).
+                // Passing the sequential order (TL,TR,BR,BL) here turned every translucent
+                // StyleBoxFlat fill (scrollbar track/grabber) into a bowtie: a wedge hole on one
+                // side and a double-blended wedge on the other (the "pyramid" UI artifact).
+                _clyde.EmitScreenRect(a, b, d, c, color);
                 return;
             }
 
@@ -392,6 +397,18 @@ namespace Robust.Client.Graphics.Clyde
 
         public override void DrawRect(Box2 rect, Color color, bool filled = true)
         {
+            // Emulated shader draws: the DamageOverlay fills the world AABB with Color.White while
+            // a GradientCircleMask shader computes the actual red/oxygen/crit vignette. The old
+            // behaviour ignored the shader entirely and drew the raw white rect (the fullscreen
+            // white/blue flash when hurt). Emit the mask parameters instead and let the browser
+            // shader produce the vignette.
+            if (_shader is ClydeWebGL.WebShaderInstance { ShaderName: { } shaderName } shaderInstance &&
+                shaderName.EndsWith("gradient_circle_mask.swsl", StringComparison.Ordinal))
+            {
+                EmitGradientCircleMask(rect, shaderInstance);
+                return;
+            }
+
             color *= Modulate;
             var a = Transform(rect.TopLeft);
             var b = Transform(rect.TopRight);
@@ -414,6 +431,42 @@ namespace Robust.Client.Graphics.Clyde
         {
             foreach (var r in rects)
                 DrawRect(r.Rect, r.Color, true);
+        }
+
+        /// <summary>
+        /// Emits the GradientCircleMask effect (mirror of
+        /// Resources/Textures/Shaders/gradient_circle_mask.swsl) for one full rect draw. The mask
+        /// is screen-space: distance from the render-target centre selects between transparent
+        /// (inside inner circle) and the mask colour at darknessAlphaOuter (outside outer circle),
+        /// with a linear alpha gradient in between.
+        /// </summary>
+        private void EmitGradientCircleMask(Box2 rect, ClydeWebGL.WebShaderInstance shader)
+        {
+            var a = Transform(rect.TopLeft);
+            var b = Transform(rect.TopRight);
+            var c = Transform(rect.BottomRight);
+            var d = Transform(rect.BottomLeft);
+
+            shader.TryGetColor("color", out var color);
+            shader.TryGetFloat("time", out var time);
+            shader.TryGetFloat("innerCircleRadius", out var innerRadius);
+            shader.TryGetFloat("innerCircleMaxRadius", out var innerMaxRadius);
+            shader.TryGetFloat("outerCircleRadius", out var outerRadius);
+            shader.TryGetFloat("outerCircleMaxRadius", out var outerMaxRadius);
+            if (!shader.TryGetFloat("darknessAlphaOuter", out var alphaOuter))
+                alphaOuter = 1f;
+
+            // A pending world texture batch must draw before this effect (stream order), and the
+            // effect itself must never be multiplied by the world lightmap (it is an immediate GL
+            // draw on the JS side, outside the batched tex program).
+            SSMV.WebClient.Renderer.WebGlBridge.FlushWorldBatch();
+            WebGlBridge.CmdCmask(
+                _clyde.Px(a.X), _clyde.Py(a.Y),
+                _clyde.Px(b.X), _clyde.Py(b.Y),
+                _clyde.Px(c.X), _clyde.Py(c.Y),
+                _clyde.Px(d.X), _clyde.Py(d.Y),
+                color.X, color.Y, color.Z,
+                time, innerRadius, innerMaxRadius, outerRadius, outerMaxRadius, alphaOuter);
         }
 
         public override void DrawRectsUnmodulated(ReadOnlySpan<WorldRect> rects)

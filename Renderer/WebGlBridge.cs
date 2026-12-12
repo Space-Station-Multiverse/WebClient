@@ -47,6 +47,7 @@ namespace SSMV.WebClient.Renderer;
         private const byte OpUiCacheBegin = 18; // begin chrome re-bake into the UI cache FBO (0)
         private const byte OpUiCacheEnd = 19;   // end chrome re-bake + blit cache to main FB (0)
         private const byte OpUiCacheBlit = 20;  // blit cached chrome over the main FB (0)
+        private const byte OpCmask = 21;        // GradientCircleMask vignette (17 floats: 8 corners + color.rgb + time + innerR + innerMaxR + outerR + outerMaxR + alphaOuter)
 
         private static byte OpcodeFor(string op, int argCount)
         {
@@ -650,6 +651,35 @@ namespace SSMV.WebClient.Renderer;
         _cmdCount++;
     }
 
+    /// <summary>
+    /// Emits the browser implementation of the GradientCircleMask shader (mirror of
+    /// Resources/Textures/Shaders/gradient_circle_mask.swsl — the DamageOverlay vignette).
+    /// Payload: 4 NDC corners, mask colour rgb, then time / innerCircleRadius /
+    /// innerCircleMaxRadius / outerCircleRadius / outerCircleMaxRadius / darknessAlphaOuter.
+    /// The JS side draws the quad immediately with a dedicated program computing the per-pixel
+    /// radial alpha from the screen centre.
+    /// </summary>
+    public static void CmdCmask(
+        float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
+        float r, float g, float b,
+        float time, float innerRadius, float innerMaxRadius, float outerRadius, float outerMaxRadius,
+        float alphaOuter)
+    {
+        Span<float> f = stackalloc float[17];
+        f[0] = x0; f[1] = y0;
+        f[2] = x1; f[3] = y1;
+        f[4] = x2; f[5] = y2;
+        f[6] = x3; f[7] = y3;
+        f[8] = r; f[9] = g; f[10] = b;
+        f[11] = time;
+        f[12] = innerRadius;
+        f[13] = innerMaxRadius;
+        f[14] = outerRadius;
+        f[15] = outerMaxRadius;
+        f[16] = alphaOuter;
+        WriteOpBlob(OpCmask, f);
+    }
+
     // Flush the per-frame batch to JS in bounded chunks (2 MiB each). A pathological frame can emit
     // tens of megabytes of commands (e.g. UI/tile mosaics); a single giant ToArray()->Uint8Array copy
     // was the residual OOM. Chunking bounds every allocation AND every JS interop copy. Sync interop
@@ -763,6 +793,7 @@ namespace SSMV.WebClient.Renderer;
             OpUiCacheBegin => 0,
             OpUiCacheEnd => 0,
             OpUiCacheBlit => 0,
+            OpCmask => 17 * 4,
             _ => 0,
         };
     }

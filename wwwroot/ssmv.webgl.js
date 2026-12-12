@@ -1317,7 +1317,10 @@
         window.addEventListener("mouseup", (e) => { const [x, y] = toGame(e); DN("OnMouseButton", e.button, true, x, y); });
         // Suppress the browser context menu so right-click is game input (the game handles it).
         window.addEventListener("contextmenu", (e) => e.preventDefault());
-        window.addEventListener("wheel", (e) => { const [x, y] = toGame(e); DN("OnWheel", e.deltaX, e.deltaY, x, y); }, { passive: true });
+        // Wheel: the browser reports deltaY>0 as scrolling DOWN, but the engine (mirroring the
+        // desktop SDL convention) expects delta.Y>0 as scrolling UP — so negate only the vertical
+        // axis. Horizontal is already in the engine's convention (deltaX>0 = scroll right = SDL).
+        window.addEventListener("wheel", (e) => { const [x, y] = toGame(e); DN("OnWheel", e.deltaX, -e.deltaY, x, y); }, { passive: true });
         // Text input (typing into line edits / chat). beforeinput fires on the focused element (the
         // hidden input) and bubbles to window; handle it once at the deepest/focused target to avoid
         // double-insertion.

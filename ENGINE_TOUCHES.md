@@ -540,4 +540,28 @@ ever fixed at the source, this cap becomes a no-op.)
 
 (The earlier `net.predict=false` and apply-count/`Math.Clamp` experiments were reverted.)
 
+### Bug: using a tile tool (e.g. the fire axe) on a ground tile crashed the web client (content-side fix)
+- **Symptom (reported + exact stack from a real browser):** picking up a fire axe and using it on a
+  floor tile "crashed the game". The wasm runtime died with
+  `DebugAssertException: Left cannot be greater than Right` at
+  `Robust.Shared.Maths.Box2.Validate` ← `Box2..ctor` ← `Content.Client.DoAfter.DoAfterOverlay.Draw`
+  → `[MONO] Process terminated. Assertion failed.` + `MONO_WASM: Assert failed: .NET runtime already
+  exited with 1`.
+- **Root cause:** using the fire axe (a `ToolTileCompatible` tool) starts a do-after, whose progress
+  bar is rendered by `DoAfterOverlay.Draw`. It builds
+  `new Box2(Vector2(StartX, 3)/ppm, Vector2(xProgress, 4)/ppm)` with
+  `xProgress = (EndX - StartX) * elapsedRatio + StartX`, and `elapsedRatio` was only upper-bounded
+  (`Math.Min(1, …)`) — never lower-bounded. When the client game timing momentarily lags a do-after's
+  `StartTime` (`time < StartTime`, which the web client's timing can produce around reconnects /
+  session-status changes), `elapsed` goes negative → `elapsedRatio < 0` → `xProgress < StartX` →
+  `Box2(left > right)`. Desktop never sees it (Release strips `Debug.Assert`; timing is consistent),
+  but the web client ships a DEBUG build (`Compile Options: DEVELOPMENT;TOOLS;DEBUG;CLIENT_SCRIPTING`),
+  so `Box2.Validate` throws `DebugAssertException` on the main thread, which mono-wasm turns into a
+  hard runtime termination.
+- **Fix (content-side, `Content.Client/DoAfter/DoAfterOverlay.cs`):** clamp `elapsed` to ≥ 0,
+  clamp both `elapsedRatio` computations to `[0, 1]`, and clamp `xProgress` to `[StartX, EndX]`, so a
+  not-yet-started do-after renders an empty bar instead of constructing an invalid `Box2`.
+  Deterministically verified with a standalone harness: the pre-fix math aborts with the exact
+  reported assertion for `elapsed < 0`; the post-fix math builds a valid box for any input.
+
 *Update this file whenever an engine edit lands.*

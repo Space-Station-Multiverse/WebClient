@@ -760,6 +760,90 @@ public static partial class FrameDriver
             return sb.ToString();
         }
 
+        /// <summary>Runtime diagnostic: deterministically reproduces the "use a tile tool (fire axe) on a
+        /// ground tile" interaction on the client — spawns a predicted FireAxe, gives it to the local
+        /// player's hand, then raises the tool's <c>AfterInteractEvent</c> (target: null = a tile) at the
+        /// tile under the player. Returns diagnostics; any exception thrown by the predicted tool path is
+        /// returned so a webclient crash can be captured without needing manual input.</summary>
+        [JSInvokable]
+        public static string FireAxeProbe()
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var player = IoCManager.Resolve<Robust.Client.Player.IPlayerManager>().LocalPlayer;
+                if (player == null || player.ControlledEntity is not { } ce)
+                    return "no-local-player";
+
+                var coords = entMan.GetComponent<Robust.Shared.GameObjects.TransformComponent>(ce).Coordinates;
+                var axe = entMan.SpawnEntity("FireAxe", coords);
+                var hands = entMan.System<Content.Shared.Hands.EntitySystems.SharedHandsSystem>();
+                var picked = hands.TryPickupAnyHand(ce, axe);
+                sb.Append($"axe={axe} picked={picked}");
+
+                // Raise the tool's tile interaction (no entity target -> a ground tile) at the player's tile.
+                var ev = new Content.Shared.Interaction.AfterInteractEvent(ce, axe, null, coords, true);
+                entMan.EventBus.RaiseLocalEvent(axe, ev);
+                sb.Append($" handled={ev.Handled}");
+            }
+            catch (Exception e)
+            {
+                sb.Append(" ERR ").Append(e);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Runtime diagnostic: reproduces a MELEE SWING (wide arc) at empty space with the
+        /// fire axe — spawns a predicted FireAxe, gives it to the local player, then calls the
+        /// client <c>MeleeWeaponSystem.DoLunge</c> exactly like a click at a bare tile would. The
+        /// swing spawns a rotated wide-arc sprite and animates it, the web-only crash candidate.
+        /// Returns diagnostics; exceptions are returned so the crash can be captured without input.</summary>
+        [JSInvokable]
+        public static string FireAxeMeleeProbe()
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var player = IoCManager.Resolve<Robust.Client.Player.IPlayerManager>().LocalPlayer;
+                if (player == null || player.ControlledEntity is not { } ce)
+                    return "no-local-player";
+
+                var coords = entMan.GetComponent<Robust.Shared.GameObjects.TransformComponent>(ce).Coordinates;
+                var axe = entMan.SpawnEntity("FireAxe", coords);
+                var hands = entMan.System<Content.Shared.Hands.EntitySystems.SharedHandsSystem>();
+                hands.TryPickupAnyHand(ce, axe);
+
+                var melee = entMan.System<Content.Client.Weapons.Melee.MeleeWeaponSystem>();
+                melee.DoLunge(ce, axe, new Robust.Shared.Maths.Angle(1.5f),
+                    new System.Numerics.Vector2(1f, 0f), "WeaponArcSlash", predicted: true);
+                sb.Append("lunge ok axe=").Append(axe);
+            }
+            catch (Exception e)
+            {
+                sb.Append(" ERR ").Append(e);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Runtime diagnostic: executes a game console command the same way pressing Enter in
+        /// the debug console would (client builds it and forwards unknown commands to the server).
+        /// Lets automation drive server commands (e.g. <c>giveaxe</c>) without the UI.</summary>
+        [JSInvokable]
+        public static string RunConsoleCommand(string cmd)
+        {
+            try
+            {
+                IoCManager.Resolve<Robust.Shared.Console.IConsoleHost>().ExecuteCommand(cmd);
+                return $"executed: {cmd}";
+            }
+            catch (Exception e)
+            {
+                return $"ERR {e}";
+            }
+        }
+
         /// <summary>Runtime diagnostic: tile atlas + floor-tile state resolution. Reports the tile
         /// atlas texture id/size/type, the definition count, and for a 5x5 block of floor tiles around
         /// the player's tile: index, def name, variant, and the resolved atlas region (source px, GL

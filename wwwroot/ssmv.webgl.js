@@ -1872,6 +1872,14 @@
     // These let the engine position every glyph on a shared baseline with proportional spacing
     // (the old header had only w/h and a constant bearing made glyphs sit at random heights).
     function rasterGlyph(font, text, px) {
+        // Only rasterize with the REAL registered face. If the FontFace has not finished its async
+        // load() yet, canvas would silently fall back to the browser default font — and the caller
+        // (C# glyph cache) would cache those wrong pixels permanently, permanently mixing fallback
+        // glyphs into the game font (looked like random bold characters / shifted glyphs).
+        // Return an empty payload instead: the C# side treats that as "not ready", does not cache,
+        // and retries next frame. Generic families (e.g. the "sans-serif" test path) skip the gate.
+        if (font.startsWith("ssmv-") && !fontFaces[font])
+            return "";
         const tmp = document.createElement("canvas");
         tmp.width = 2;
         tmp.height = 2;

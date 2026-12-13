@@ -97,6 +97,13 @@ internal sealed class BrowserFontManager : IFontManagerInternal
 
 internal sealed class BrowserFontFace : IFontFaceHandle
 {
+    // Monotonic id distinguishing each loaded face (Regular/Bold/Italic/Symbols variants are
+    // separate faces). Used to keep the shared GL glyph-texture cache from mixing pixels between
+    // different faces that rasterize the same codepoint at the same pixel size. 0 is reserved for
+    // the generic "sans-serif" test face (ClydeWebGL.DrawTestText).
+    private static int _nextFaceId;
+    public int FaceId { get; } = ++_nextFaceId;
+
     public BrowserFontFace(byte[] data, TtfMetrics metrics)
     {
         Data = data;
@@ -228,7 +235,14 @@ internal sealed class BrowserFontInstance : IFontInstanceHandle
         var px = RasterPx(scale);
         var key = (px, rune.Value);
         if (_glyphCache.TryGetValue(key, out var cached))
-            return cached;
+        {
+            // The GL-side glyph texture cache evicts under memory pressure; a surviving entry here
+            // can then reference a DISPOSED texture. Drop it and rebuild (the process-wide raster
+            // cache still has the pixels, so the rebuild is a cheap re-upload, not a re-rasterize).
+            if (cached.Texture is not ClydeWebGL.WebTexture { Disposed: true })
+                return cached;
+            _glyphCache.Remove(key);
+        }
 
         CachedGlyph result;
         try
@@ -239,8 +253,14 @@ internal sealed class BrowserFontInstance : IFontInstanceHandle
             var raster = WebGlBridge.RasterizeGlyphSync(_face.FaceName, rune.ToString(), px);
             if (raster is { Rgba: { Length: > 0 } } g && ClydeWebGL.Current != null)
             {
-                var tex = ClydeWebGL.Current.GetOrCreateGlyphTexture(key, g.Width, g.Height, g.Rgba);
+                var tex = ClydeWebGL.Current.GetOrCreateGlyphTexture(
+                    (_face.FaceId, px, rune.Value), g.Width, g.Height, g.Rgba);
                 result = new CachedGlyph(tex, g.Width, g.Height, g.BearingX, g.BearingY, g.Advance);
+                // Cache only real rasters. A failed raster (font face not registered/loaded in the
+                // browser yet) must NOT be cached: it would poison the cache with fallback metrics
+                // for the lifetime of the instance. Return a transient placeholder instead; the
+                // next frame retries and, once the face is ready, rasterizes with the real font.
+                _glyphCache[key] = result;
             }
             else
             {
@@ -252,7 +272,6 @@ internal sealed class BrowserFontInstance : IFontInstanceHandle
             result = new CachedGlyph(null, 0, 0, 0, 0, ToPx(_face.Metrics.UnitsPerEm / 2, scale));
         }
 
-        _glyphCache[key] = result;
         return result;
     }
 

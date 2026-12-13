@@ -843,7 +843,7 @@ namespace Robust.Client.Graphics.Clyde
         private void DrawTestText(string text, int x, int y, float px, Color color)
         {
             var cx = x;
-            var key = (0, 0);
+            var key = (0, 0, 0);
             foreach (var ch in text)
             {
                 var res = SSMV.WebClient.Renderer.WebGlBridge
@@ -851,7 +851,8 @@ namespace Robust.Client.Graphics.Clyde
                 if (res == null)
                     return;
                 var (gw, gh, rgba) = (res.Value.Width, res.Value.Height, res.Value.Rgba);
-                key = ((int)px, (int)ch);
+                // Face id 0 = the generic "sans-serif" test face (real BrowserFontFaces start at 1).
+                key = (0, (int)px, (int)ch);
                 var tex = GetOrCreateGlyphTexture(key, gw, gh, rgba);
                 EmitScreenTexQuad(
                     new System.Numerics.Vector2(cx, y),
@@ -2359,17 +2360,23 @@ namespace Robust.Client.Graphics.Clyde
             return tex;
         }
 
-        /// <summary>Per-font-instance glyph textures (keyed by raster pixel size + codepoint).</summary>
-        private readonly Dictionary<(int, int), WebTexture> _glyphTextures = new();
+        /// <summary>Shared GL glyph textures, keyed by (font face id, raster pixel size, codepoint).
+        /// The FACE ID is essential: bold/italic/symbols variants are separate registered faces
+        /// (different BrowserFontFace instances) that rasterize the same codepoint at the same pixel
+        /// size differently. Keying by (px, codepoint) alone made the first face to rasterize a given
+        /// glyph claim the shared texture, so e.g. a bold face's pixels were drawn for the regular
+        /// face's glyph (visible as randomly-bold characters) and differently-shaped variants
+        /// (italic 'l') sat offset from their correct bearing.</summary>
+        private readonly Dictionary<(int FaceId, int Px, int CodePoint), WebTexture> _glyphTextures = new();
 
-        // The glyph cache is keyed by (pixel size, codepoint) and would otherwise grow WITHOUT bound:
-        // every distinct glyph the UI ever draws at every distinct pixel size would keep a C# WebTexture
-        // (and its JS WebGL texture + RGBA) alive forever. Over a long session (menu/HUD with lots of
-        // text at many sizes) that accumulation on a capped wasm heap was a real contributor to the
-        // residual OOM after sustained rendering. Cap it and evict the oldest entries beyond the cap.
+        // The glyph cache would otherwise grow WITHOUT bound: every distinct glyph the UI ever draws
+        // at every distinct pixel size would keep a C# WebTexture (and its JS WebGL texture + RGBA)
+        // alive forever. Over a long session (menu/HUD with lots of text at many sizes) that
+        // accumulation on a capped wasm heap was a real contributor to the residual OOM after
+        // sustained rendering. Cap it and evict the oldest entries beyond the cap.
         private const int MaxGlyphTextures = 3072;
 
-        internal WebTexture GetOrCreateGlyphTexture((int Px, int CodePoint) key, int w, int h, byte[] rgba)
+        internal WebTexture GetOrCreateGlyphTexture((int FaceId, int Px, int CodePoint) key, int w, int h, byte[] rgba)
         {
             if (_glyphTextures.TryGetValue(key, out var tex))
                 return tex;
@@ -2386,7 +2393,7 @@ namespace Robust.Client.Graphics.Clyde
         private void EvictOldestGlyphTexture()
         {
             WebTexture? oldest = null;
-            var oldestKey = default((int, int));
+            var oldestKey = default((int, int, int));
             foreach (var (k, v) in _glyphTextures)
             {
                 if (oldest == null || v.Created < oldest.Created)
@@ -2579,6 +2586,11 @@ namespace Robust.Client.Graphics.Clyde
             /// <summary>Creation tick for cache-eviction ordering (see the glyph-texture cap).</summary>
             public long Created { get; }
 
+            /// <summary>True once disposed (GL texture deleted). Glyph caches hold WebTexture
+            /// references long-term; they use this to detect that the shared glyph-texture cache
+            /// evicted their texture and rebuild it from the retained raster pixels.</summary>
+            public bool Disposed { get; private set; }
+
             public void SetWhite()
             {
                 var buf = new byte[4];
@@ -2636,6 +2648,7 @@ namespace Robust.Client.Graphics.Clyde
 
             protected override void Dispose(bool disposing)
             {
+                Disposed = true;
                 if (disposing)
                     _ = SSMV.WebClient.Renderer.WebGlBridge.DeleteTexture(TextureId);
                 _owner._textures.Remove(TextureId);

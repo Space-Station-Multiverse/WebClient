@@ -148,6 +148,15 @@ namespace Robust.Client.Graphics.Clyde
         // coordinate space; this transform projects world meters -> absolute screen pixels.
         private Matrix3x2 _worldToPixel = Matrix3x2.Identity;
         private bool _worldToPixelValid;
+
+        /// <summary>Diagnostic: the world->screen-pixel matrix the last world pass actually rasterized
+        /// with (the render side of the click-alignment equation).</summary>
+        public Matrix3x2 DiagWorldToPixel => _worldToPixel;
+        public bool DiagWorldToPixelValid => _worldToPixelValid;
+        // Opt-in diagnostics used by the Chrome world-click regression test.
+        internal static int WorldClickProbeEntity = -1;
+        internal static float[]? WorldClickProbeQuad;
+        internal static bool WorldClickLegacyProjection;
         private List<Entity<MapGridComponent>> _worldGrids = new();
         private bool _worldErrorLogged;
 
@@ -1106,6 +1115,10 @@ namespace Robust.Client.Graphics.Clyde
         private float _diagMaxPxX = float.MinValue;
         private bool _diagUsedControlMatrix;
 
+        /// <summary>Diagnostic: whether the last world pass used the viewport control's local-to-screen
+        /// matrix (true) or the stretch-canvas fallback (false). Exposed for the click-scan diagnostics.</summary>
+        public bool DiagUsedControlMatrix => _diagUsedControlMatrix;
+
         private void GatherLights(IEye eye, Vector2 aabbCenter, Vector2 aabbSize)
         {
             _pointLights.Clear();
@@ -1282,6 +1295,9 @@ namespace Robust.Client.Graphics.Clyde
         private void DrawScreenOverlays(Viewport vp, IRenderHandle handle, IViewportControl control,
             in UIBox2i bounds, Robust.Shared.Enums.OverlaySpace space)
         {
+            if (space == Robust.Shared.Enums.OverlaySpace.ScreenSpaceBelowWorld)
+                vp.RenderingControl = control;
+
             try
             {
                 _overlayMgr ??= IoCManager.Resolve<Robust.Client.Graphics.IOverlayManagerInternal>();
@@ -1421,8 +1437,13 @@ namespace Robust.Client.Graphics.Clyde
             var usedControlMatrix = false;
             try
             {
-                var eyeMgr = IoCManager.Resolve<IEyeManager>();
-                if (eyeMgr.CurrentEye == eye && eyeMgr.MainViewport is { } viewportControl)
+                // Keep the owning control on the viewport, including frames where the UI is cached
+                // and no control Draw/RenderScreenOverlaysBelow call occurs. MainViewport can be
+                // reassigned to the root container and does not necessarily own this world pass.
+                var eyeManager = IoCManager.Resolve<IEyeManager>();
+                var viewportControl = WorldClickLegacyProjection ? eyeManager.MainViewport :
+                    vp.RenderingControl ?? eyeManager.MainViewport;
+                if (viewportControl != null && (!WorldClickLegacyProjection || eyeManager.CurrentEye == eye))
                 {
                     _worldToPixel = worldToLocal * viewportControl.GetLocalToScreenMatrix();
                     usedControlMatrix = true;
@@ -2199,7 +2220,7 @@ namespace Robust.Client.Graphics.Clyde
 
                     handle.Modulate = LightAt(pos);
                     var capture = false;
-                    if (replay && sprite.IsInert)
+                    if ((replay && sprite.IsInert) || uid.Id == WorldClickProbeEntity)
                     {
                         // Only single-quad inert sprites are captured (multi-quad sprites are rejected
                         // by the recorder and simply re-render every frame, as before).
@@ -2216,17 +2237,22 @@ namespace Robust.Client.Graphics.Clyde
                         {
                             if (SSMV.WebClient.Renderer.WebGlBridge.EndReplayRecord(out var texId, out var quad))
                             {
-                                if (_spriteReplays.Count >= SpriteReplayCap)
-                                    _spriteReplays.Clear();
-                                _spriteReplays[uid] = new SpriteReplay
+                                if (uid.Id == WorldClickProbeEntity)
+                                    WorldClickProbeQuad = quad;
+                                if (replay)
                                 {
-                                    Version = _worldToPixelVersion,
-                                    Px = pos.X,
-                                    Py = pos.Y,
-                                    Rot = rotTheta,
-                                    TexId = texId,
-                                    Quad = quad,
-                                };
+                                    if (_spriteReplays.Count >= SpriteReplayCap)
+                                        _spriteReplays.Clear();
+                                    _spriteReplays[uid] = new SpriteReplay
+                                    {
+                                        Version = _worldToPixelVersion,
+                                        Px = pos.X,
+                                        Py = pos.Y,
+                                        Rot = rotTheta,
+                                        TexId = texId,
+                                        Quad = quad,
+                                    };
+                                }
                             }
                             else if (_spriteReplays.Count > 0)
                             {
@@ -2937,6 +2963,7 @@ namespace Robust.Client.Graphics.Clyde
 
             public void Dispose()
             {
+                RenderingControl = null;
                 ClearCachedResources?.Invoke(new ClearCachedViewportResourcesEvent(Id, null));
             }
 
@@ -2952,6 +2979,7 @@ namespace Robust.Client.Graphics.Clyde
                 new DummyRenderTexture(Vector2i.One, new DummyTexture(Vector2i.One));
 
             public IEye? Eye { get; set; }
+            public IViewportControl? RenderingControl { get; set; }
             public Vector2i Size { get; }
             public event Action<ClearCachedViewportResourcesEvent>? ClearCachedResources;
             public Color? ClearColor { get; set; } = Color.Black;

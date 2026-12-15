@@ -4,6 +4,8 @@ using Robust.Client.GameStates;
 using Robust.Client.Graphics.Clyde;
 using Robust.Client.Input;
 using Robust.Client.State;
+using Robust.Client.Utility;
+using Robust.Shared.Graphics;
 using Robust.Shared.Map;
 using Robust.Shared.Maths;
 using Robust.Shared.IoC;
@@ -451,7 +453,7 @@ public static partial class FrameDriver
             try
             {
                 var mem = GC.GetTotalMemory(false);
-                System.Console.WriteLine($"[frame] diag frames={_diagFrames} managedBytes={mem} heapMB={mem / (1024 * 1024)}");
+                System.Console.WriteLine($"[frame] diag frames={_diagFrames} managedBytes={mem} heapMB={mem / (1024 * 1024)} tid={Environment.CurrentManagedThreadId}");
             }
             catch
             {
@@ -503,6 +505,1043 @@ public static partial class FrameDriver
 
         return sb.ToString();
     }
+
+        /// <summary>Runtime diagnostic: deterministically moves an entity client-side by (dx, dy),
+        /// forces the sprite-tree update, and scans the tree's stored bounds before/after. Isolates
+        /// whether entity movement is reflected in the sprite tree (the click-query data source)
+        /// without physics/drift interference.</summary>
+        [JSInvokable]
+        public static string GetTreeMoveDiag(int uidArg, float dx, float dy)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var xformSys = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>();
+                var spriteTree = entMan.System<Robust.Client.ComponentTrees.SpriteTreeSystem>();
+                var uid = new Robust.Shared.GameObjects.EntityUid(uidArg);
+                if (!uid.IsValid() || !entMan.EntityExists(uid))
+                    return "no-such-entity";
+
+                bool Hits(float cy, float px)
+                {
+                    var box = new Box2(px - 0.02f, cy - 0.005f, px + 0.02f, cy + 0.005f);
+                    foreach (var e in spriteTree.QueryAabb(xformSys.GetMapId(uid), box))
+                        if (e.Uid == uid)
+                            return true;
+                    return false;
+                }
+
+                string Scan()
+                {
+                    var pos = xformSys.GetWorldPosition(uid);
+                    var s = new System.Text.StringBuilder();
+                    var any = false;
+                    for (var d = -1.5f; d <= 1.501f; d += 0.1f)
+                    {
+                        var hit = Hits(pos.Y + d, pos.X);
+                        s.Append(hit ? '^' : '.');
+                        any |= hit;
+                    }
+                    return any ? s.ToString() : "NEVER-HIT";
+                }
+
+                var before = xformSys.GetWorldPosition(uid);
+                sb.Append($"uid={uid} before=({before.X:F3},{before.Y:F3}) scanBefore=").Append(Scan());
+
+                // Client-side move.
+                var xform = entMan.GetComponent<Robust.Shared.GameObjects.TransformComponent>(uid);
+                xformSys.SetWorldPosition((uid, xform), before + new System.Numerics.Vector2(dx, dy));
+                spriteTree.QueueTreeUpdate(uid, entMan.GetComponent<Robust.Client.GameObjects.SpriteComponent>(uid));
+                spriteTree.UpdateTreePositions();
+
+                var after = xformSys.GetWorldPosition(uid);
+                sb.Append($" after=({after.X:F3},{after.Y:F3}) scanAfter=").Append(Scan());
+
+                // Also verify a click-style query at the new centre.
+                var box = new Box2(after.X - 0.5f, after.Y - 0.5f, after.X + 0.5f, after.Y + 0.5f);
+                var found = false;
+                foreach (var e in spriteTree.QueryAabb(xformSys.GetMapId(uid), box))
+                    if (e.Uid == uid) { found = true; break; }
+                sb.Append($" centreQuery={found}");
+            }
+            catch (Exception e)
+            {
+                sb.Append($" ERR {e.GetType().Name}: {e.Message} {e.StackTrace}");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Runtime diagnostic: samples the sprite-tree query behaviour for one entity over
+        /// time (thin probe boxes at the entity centre, +1m and +2m above) to catch TRANSIENT tree
+        /// corruption: reports flips between hit/miss across samples along with per-sample invariant
+        /// checks.</summary>
+        [JSInvokable]
+        public static async Task<string> GetTreeWatchDiag(int uidArg, int samples)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var xformSys = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>();
+                var spriteTree = entMan.System<Robust.Client.ComponentTrees.SpriteTreeSystem>();
+                var uid = new Robust.Shared.GameObjects.EntityUid(uidArg);
+                if (!uid.IsValid() || !entMan.EntityExists(uid))
+                    return "no-such-entity";
+                samples = Math.Clamp(samples, 1, 120);
+
+                for (var s = 0; s < samples; s++)
+                {
+                    var pos = xformSys.GetWorldPosition(uid);
+                    var mapId = xformSys.GetMapId(uid);
+                    bool Hits(float cy)
+                    {
+                        var box = new Box2(pos.X - 0.02f, cy - 0.005f, pos.X + 0.02f, cy + 0.005f);
+                        foreach (var e in spriteTree.QueryAabb(mapId, box))
+                            if (e.Uid == uid)
+                                return true;
+                        return false;
+                    }
+
+                    var c = Hits(pos.Y);
+                    var upA = Hits(pos.Y + 0.3f);
+                    var upB = Hits(pos.Y + 0.45f);
+                    var dnA = Hits(pos.Y - 0.3f);
+                    var dnB = Hits(pos.Y - 0.45f);
+                    var top = Hits(pos.Y + 0.55f);
+                    var bot = Hits(pos.Y - 0.55f);
+                    sb.Append($"[{s}] ({pos.X:F2},{pos.Y:F2}) c={(c ? 1 : 0)} +.3={(upA ? 1 : 0)} +.45={(upB ? 1 : 0)}" +
+                              $" -.3={(dnA ? 1 : 0)} -.45={(dnB ? 1 : 0)} top={(top ? 1 : 0)} bot={(bot ? 1 : 0)}");
+                    if (!c) sb.Append(" <CENTRE-MISS>");
+                    if (top) sb.Append(" <TOP-PHANTOM>");
+                    if (bot) sb.Append(" <BOT-PHANTOM>");
+                    sb.Append(' ');
+                    await Task.Delay(100);
+                }
+            }
+            catch (Exception e)
+            {
+                sb.Append($" ERR {e.GetType().Name}: {e.Message}");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Runtime diagnostic: full serialization of the grid sprite tree's node pool
+        /// (index, aabb, child1, child2, parent, height, userdata uid, root) for offline structural
+        /// validation of a suspected B2DynamicTree corruption.</summary>
+        [JSInvokable]
+        public static string GetTreeDumpDiag()
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var xformSys = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>();
+                var player = IoCManager.Resolve<Robust.Client.Player.IPlayerManager>().LocalPlayer;
+                if (player?.ControlledEntity is not { } ce)
+                    return "no-local-player";
+                var gridUid = entMan.GetComponent<Robust.Shared.GameObjects.TransformComponent>(ce).GridUid;
+                if (gridUid == null || !entMan.TryGetComponent<Robust.Client.ComponentTrees.SpriteTreeComponent>(gridUid, out var treeComp))
+                    return "no-grid-tree";
+
+                var tree = treeComp.Tree;
+                var b2Field = tree.GetType().GetField("_b2Tree");
+                var b2 = b2Field?.GetValue(tree);
+                var nodesField = b2!.GetType().GetField("_nodes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var nodesArr = (System.Array)nodesField!.GetValue(b2)!;
+                var elemType = nodesArr.GetType().GetElementType()!;
+                var fAabb = elemType.GetField("Aabb")!;
+                var fChild1 = elemType.GetField("Child1")!;
+                var fChild2 = elemType.GetField("Child2")!;
+                var fParent = elemType.GetField("Parent")!;
+                var fHeight = elemType.GetField("Height")!;
+                var fUserData = elemType.GetField("UserData")!;
+                var fLeaf = elemType.GetProperty("IsLeaf")!;
+                var rootF = b2.GetType().GetField("_root", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                int Pv(object? o) { var v = o?.GetType().GetField("_value", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic); return v != null ? (int)v.GetValue(o)! : -1; }
+
+                int ProxyToInt(object? proxy)
+                {
+                    if (proxy == null) return -1;
+                    var v = proxy.GetType().GetField("_value", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    return v != null ? (int)v.GetValue(proxy)! : -1;
+                }
+
+                sb.Append($"root={Pv(rootF.GetValue(b2))} cap={nodesArr.Length};");
+                var lookupField = tree.GetType().GetField("_nodeLookup", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var lookup = (System.Collections.IDictionary)lookupField!.GetValue(tree)!;
+                var proxyByUid = new System.Collections.Generic.Dictionary<int, int>();
+                foreach (System.Collections.DictionaryEntry de in lookup)
+                {
+                    var uidObj = de.Key.GetType().GetProperty("Uid")?.GetValue(de.Key);
+                    var uidV = uidObj?.GetType().GetField("Id");
+                    var uid = uidV != null ? (int)uidV.GetValue(uidObj)! : -1;
+                    proxyByUid[uid] = ProxyToInt(de.Value);
+                }
+                sb.Append("lookup:");
+                foreach (var kv in proxyByUid)
+                    sb.Append($" {kv.Key}:{kv.Value}");
+                sb.Append(";nodes:");
+                for (var i = 0; i < nodesArr.Length; i++)
+                {
+                    var n = nodesArr.GetValue(i)!;
+                    var h = (short)fHeight.GetValue(n)!;
+                    if (h < 0)
+                        continue; // free node
+                    var isLeaf = (bool)fLeaf.GetValue(n)!;
+                    var udUid = -1;
+                    if (isLeaf)
+                    {
+                        var ud = fUserData.GetValue(n);
+                        var uidObj = ud?.GetType().GetProperty("Uid")?.GetValue(ud);
+                        var uidV = uidObj?.GetType().GetField("Id");
+                        udUid = uidV != null ? (int)uidV.GetValue(uidObj)! : -1;
+                    }
+                    sb.Append($" {i}|{fAabb.GetValue(n)}|{Pv(fChild1.GetValue(n))}|{Pv(fChild2.GetValue(n))}|{Pv(fParent.GetValue(n))}|{h}|{udUid}");
+                }
+            }
+            catch (Exception e)
+            {
+                sb.Append($" ERR {e.GetType().Name}: {e.Message}");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Runtime diagnostic: position-independent click-map integrity check. Finds the
+        /// nearest SheetPlastic to the player and dumps its layer's RSI state, the click-map atlas
+        /// offset, the renderer's atlas region for the same state, and the click-map cell contents —
+        /// so per-boot RSI/atlas corruption (wrong offsets, wrong cell art) is directly visible.</summary>
+        [JSInvokable]
+        public static string GetPlasticCellDiag()
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var xformSys = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>();
+                var player = IoCManager.Resolve<Robust.Client.Player.IPlayerManager>().LocalPlayer;
+                if (player?.ControlledEntity is not { } ce)
+                    return "no-local-player";
+
+                var playerPos = xformSys.GetWorldPosition(ce);
+                Robust.Shared.GameObjects.EntityUid? nearest = null;
+                var nearestD = float.MaxValue;
+                var q = entMan.EntityQueryEnumerator<Robust.Client.GameObjects.SpriteComponent,
+                    Robust.Shared.GameObjects.TransformComponent,
+                    Robust.Shared.GameObjects.MetaDataComponent>();
+                while (q.MoveNext(out var u, out var _s, out var xf, out var m))
+                {
+                    var pid = m.EntityPrototype?.ID ?? "";
+                    if (!pid.Contains("SheetPlastic", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var p = xformSys.GetWorldPosition(u);
+                    var d = System.Numerics.Vector2.DistanceSquared(p, playerPos);
+                    if (d < nearestD)
+                    {
+                        nearestD = d;
+                        nearest = u;
+                    }
+                }
+
+                if (nearest == null)
+                    return "no-plastic";
+
+                var sprite = entMan.GetComponent<Robust.Client.GameObjects.SpriteComponent>(nearest.Value);
+                var clickMaps = IoCManager.Resolve<Content.Client.Clickable.IClickMapManager>();
+                var li = 0;
+                foreach (var layer in sprite.AllLayers)
+                {
+                    if (layer is not Robust.Client.GameObjects.SpriteComponent.Layer l)
+                        continue;
+                    if (l.ActualRsi is not { } rsi || !rsi.TryGetState(l.State, out var rsiState))
+                        continue;
+
+                    var dir = Robust.Client.GameObjects.SpriteComponent.Layer.GetDirection(
+                        rsiState.RsiDirections, Angle.Zero);
+                    sb.Append($" uid={nearest} protoOk st={l.State}({rsiState.Size.X}x{rsiState.Size.Y}) dir={dir} frame={l.AnimationFrame}");
+                    if (clickMaps.TryDiagOffset(rsi, l.State, dir, l.AnimationFrame, out var off, out var atlasSize))
+                        sb.Append($" cmOffset={off}");
+                    var frameTex = rsiState.GetFrame(dir, l.AnimationFrame);
+                    if (frameTex is Robust.Client.Graphics.AtlasTexture fat)
+                    {
+                        var fsrc = fat.SourceTexture;
+                        var fn = fat.NormalizedSubRegion;
+                        sb.Append($" renderRegion=[{fn.Left * fsrc.Width:F0},{fn.Top * fsrc.Height:F0}-" +
+                                  $"{fn.Right * fsrc.Width:F0},{fn.Bottom * fsrc.Height:F0}] src={fsrc.Width}x{fsrc.Height}");
+                    }
+                    sb.Append(" cell=").Append(clickMaps.DiagDumpCell(rsi, l.State, dir, l.AnimationFrame));
+                    li++;
+                    if (li >= 1) break;
+                }
+
+                if (li == 0)
+                    sb.Append(" no-rsi-layer");
+            }
+            catch (Exception e)
+            {
+                sb.Append($" ERR {e.GetType().Name}: {e.Message}");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Runtime diagnostic: audits the REAL grid sprite tree in the running game — for
+        /// every stored proxy, query the tree with its own stored AABB (local space, no conversion) and
+        /// verify the proxy is returned. Reports the number of self-query failures and examples, which
+        /// isolates B2 traversal defects on the live tree from data problems.</summary>
+        [JSInvokable]
+        public static string TreeAuditDiag()
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var xformSys = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>();
+                var player = IoCManager.Resolve<Robust.Client.Player.IPlayerManager>().LocalPlayer;
+                if (player?.ControlledEntity is not { } ce)
+                    return "no-local-player";
+                var gridUid = entMan.GetComponent<Robust.Shared.GameObjects.TransformComponent>(ce).GridUid;
+                if (gridUid == null || !entMan.TryGetComponent<Robust.Client.ComponentTrees.SpriteTreeComponent>(gridUid, out var treeComp))
+                    return "no-grid-tree";
+
+                var tree = treeComp.Tree;
+                var nodeLookupField = tree.GetType().GetField("_nodeLookup",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var lookup = nodeLookupField?.GetValue(tree) as System.Collections.IDictionary;
+                if (lookup == null)
+                    return "no-lookup";
+
+                var total = 0;
+                var failed = 0;
+                var examples = "";
+                foreach (System.Collections.DictionaryEntry de in lookup)
+                {
+                    total++;
+                    var entry = de.Key;
+                    var proxy = de.Value;
+                    var b2Field = tree.GetType().GetField("_b2Tree");
+                    var b2 = b2Field?.GetValue(tree);
+                    var getFat = b2?.GetType().GetMethod("GetFatAabb");
+                    var aabbObj = getFat?.Invoke(b2, new object?[] { proxy });
+                    if (aabbObj is not Box2 box)
+                        continue;
+
+                    var found = false;
+                    foreach (var other in tree.QueryAabb(box))
+                    {
+                        var otherUidProp = other.GetType().GetProperty("Uid");
+                        var thisUidProp = entry.GetType().GetProperty("Uid");
+                        if (otherUidProp?.GetValue(other) is Robust.Shared.GameObjects.EntityUid ou &&
+                            thisUidProp?.GetValue(entry) is Robust.Shared.GameObjects.EntityUid tu &&
+                            ou == tu)
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+
+                    if (!found)
+                    {
+                        failed++;
+                        if (examples.Length < 400)
+                        {
+                            var u = entry.GetType().GetProperty("Uid")?.GetValue(entry);
+                            var proto = entMan.TryGetComponent<Robust.Shared.GameObjects.MetaDataComponent>((Robust.Shared.GameObjects.EntityUid)u!, out var m)
+                                ? m.EntityPrototype?.ID ?? "?" : "?";
+                            examples += $" [{proto} box={box}]";
+                        }
+                    }
+                }
+
+                sb.Append($"proxies={total} selfQueryFailures={failed}{examples}");
+            }
+            catch (Exception e)
+            {
+                sb.Append($" ERR {e.GetType().Name}: {e.Message}");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Runtime diagnostic: self-test of Robust.Shared.Physics.DynamicTree (the B2 dynamic
+        /// AABB tree the sprite tree uses) inside the wasm runtime. Builds a synthetic tree of known
+        /// non-overlapping boxes, queries each box, moves proxies around, and re-verifies. Any mismatch
+        /// between the stored box and the query result indicates a wasm-AOT codegen or logic defect in
+        /// the tree, which would corrupt click/lookup queries.</summary>
+        [JSInvokable]
+        public static string TreeSelfTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                const int N = 400;
+                var boxes = new Box2[N];
+                // Dynamic extract (like the game's CalculateBounds): reads the CURRENT stored box.
+                // Start the node pool SMALL so it must Expand (Array.Resize) as proxies are added —
+                // the game's sprite tree grows past its initial capacity, unlike earlier self-tests.
+                var tree = new Robust.Shared.Physics.DynamicTree<int>((in int item) => boxes[item], capacity: 64);
+
+                for (var i = 0; i < N; i++)
+                {
+                    boxes[i] = new Box2(i % 40 - 0.45f, i / 40 - 0.45f, i % 40 + 0.45f, i / 40 + 0.45f);
+                    tree.Add(i, boxes[i]);
+                }
+
+                var failures = 0;
+                for (var i = 0; i < N; i++)
+                {
+                    var found = false;
+                    foreach (var item in tree.QueryAabb(boxes[i]))
+                        if (item == i)
+                            found = true;
+                    if (!found)
+                        failures++;
+                }
+
+                sb.Append($"initial: {N - failures}/{N} found");
+
+                // Move 100 proxies elsewhere and re-verify.
+                var rnd = new System.Random(1234);
+                var moveFail = 0;
+                for (var m = 0; m < 100; m++)
+                {
+                    var i = rnd.Next(N);
+                    var nx = rnd.Next(0, 40);
+                    var ny = rnd.Next(0, N / 40);
+                    boxes[i] = new Box2(nx - 0.45f, ny - 0.45f, nx + 0.45f, ny + 0.45f);
+                    tree.Update(i, boxes[i]);
+                }
+
+                for (var i = 0; i < N; i++)
+                {
+                    var found = false;
+                    foreach (var item in tree.QueryAabb(boxes[i]))
+                        if (item == i)
+                            found = true;
+                    if (!found)
+                        moveFail++;
+                }
+
+                sb.Append($"; after 100 moves: {N - moveFail}/{N} found");
+
+                // Query points at each box centre (like the click query does).
+                var pointFail = 0;
+                for (var i = 0; i < N; i++)
+                {
+                    var found = false;
+                    var c = boxes[i].Center;
+                    foreach (var item in tree.QueryAabb(new Box2(c - new System.Numerics.Vector2(0.4f), c + new System.Numerics.Vector2(0.4f))))
+                        if (item == i)
+                            found = true;
+                    if (!found)
+                        pointFail++;
+                }
+
+                sb.Append($"; small-box queries: {N - pointFail}/{N} found");
+
+                // Same test but with a tree element type that CONTAINS MANAGED REFERENCES (like the
+                // game's ComponentTreeEntry<SpriteComponent>) — a wasm-AOT stride/interior-pointer
+                // defect would only manifest for this layout, not for plain int.
+                var boxes2 = new Box2[N];
+                var objs = new RefItem[N];
+                var tree2 = new Robust.Shared.Physics.DynamicTree<RefItem>((in RefItem item) => boxes2[item.Id], capacity: 64);
+                for (var i = 0; i < N; i++)
+                {
+                    boxes2[i] = new Box2(i % 40 - 0.45f, i / 40 - 0.45f, i % 40 + 0.45f, i / 40 + 0.45f);
+                    objs[i] = new RefItem(i, new object(), new object());
+                    tree2.Add(objs[i], boxes2[i]);
+                }
+
+                var refFail = 0;
+                for (var i = 0; i < N; i++)
+                {
+                    var found = false;
+                    foreach (var item in tree2.QueryAabb(boxes2[i]))
+                        if (item.Id == i)
+                            found = true;
+                    if (!found)
+                        refFail++;
+                }
+
+                sb.Append($"; refItem tree: {N - refFail}/{N} found");
+
+                // Move 100 and re-verify (exercises MoveProxy with the managed-ref layout).
+                for (var m = 0; m < 100; m++)
+                {
+                    var i = rnd.Next(N);
+                    var nx = rnd.Next(0, 40);
+                    var ny = rnd.Next(0, N / 40);
+                    boxes2[i] = new Box2(nx - 0.45f, ny - 0.45f, nx + 0.45f, ny + 0.45f);
+                    tree2.Update(objs[i], boxes2[i]);
+                }
+
+                var refMoveFail = 0;
+                for (var i = 0; i < N; i++)
+                {
+                    var found = false;
+                    foreach (var item in tree2.QueryAabb(boxes2[i]))
+                        if (item.Id == i)
+                            found = true;
+                    if (!found)
+                        refMoveFail++;
+                }
+
+                sb.Append($"; refItem after moves: {N - refMoveFail}/{N} found");
+            }
+            catch (Exception e)
+            {
+                sb.Append($" ERR {e.GetType().Name}: {e.Message}");
+            }
+            return sb.ToString();
+        }
+
+        private sealed class RefItem
+        {
+            public readonly int Id;
+            public readonly object? A;
+            public readonly object? B;
+
+            public RefItem(int id, object? a, object? b)
+            {
+                Id = id;
+                A = a;
+                B = b;
+            }
+        }
+
+        /// <summary>Runtime diagnostic: inspects an entity's sprite-tree membership, reports the tree's
+        /// stored bounds (thin-box scan) BEFORE, forces QueueTreeUpdate + UpdateTreePositions, and scans
+        /// again AFTER. Confirms whether stale sprite-tree bounds cause click-registration failures and
+        /// whether a forced tree update repairs them.</summary>
+        [JSInvokable]
+        public static string GetTreeFixDiag(int uidArg)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var xformSys = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>();
+                var spriteTree = entMan.System<Robust.Client.ComponentTrees.SpriteTreeSystem>();
+                var uid = new Robust.Shared.GameObjects.EntityUid(uidArg);
+                if (!uid.IsValid() || !entMan.EntityExists(uid))
+                    return "no-such-entity";
+
+                var pos = xformSys.GetWorldPosition(uid);
+                var mapId = xformSys.GetMapId(uid);
+                var sprite = entMan.GetComponent<Robust.Client.GameObjects.SpriteComponent>(uid);
+
+                bool Hits(float cy)
+                {
+                    var box = new Box2(pos.X - 0.02f, cy - 0.005f, pos.X + 0.02f, cy + 0.005f);
+                    foreach (var e in spriteTree.QueryAabb(mapId, box))
+                        if (e.Uid == uid)
+                            return true;
+                    return false;
+                }
+
+                string Scan()
+                {
+                    var s = new System.Text.StringBuilder();
+                    var any = false;
+                    for (var dy = -2.0f; dy <= 2.001f; dy += 0.1f)
+                    {
+                        var hit = Hits(pos.Y + dy);
+                        s.Append(hit ? '^' : '.');
+                        any |= hit;
+                    }
+                    return any ? s.ToString() : "NEVER-HIT";
+                }
+
+                sb.Append($"tid={Environment.CurrentManagedThreadId} ");
+                sb.Append($"uid={uid} world=({pos.X:F3},{pos.Y:F3}) treeUid={sprite.TreeUid}" +
+                          $" queued={sprite.TreeUpdateQueued} addToTree={sprite.AddToTree}" +
+                          $" visible={sprite.Visible} occluded={sprite.ContainerOccluded}" +
+                          $" layers={sprite.Layers.Count} inTree={sprite.Tree != null}");
+
+                // Cached bounds state (the value ExtractAabb will actually use at tree-update time).
+                var boundsDirtyField = typeof(Robust.Client.GameObjects.SpriteComponent).GetField("BoundsDirty",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                var boundsField = typeof(Robust.Client.GameObjects.SpriteComponent).GetField("_bounds",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                sb.Append($" spriteBoundsDirty={boundsDirtyField?.GetValue(sprite)} spriteBounds={boundsField?.GetValue(sprite)}");
+                var li = 0;
+                foreach (var layer in sprite.Layers)
+                {
+                    var lBoundsDirty = typeof(Robust.Client.GameObjects.SpriteComponent.Layer).GetField("BoundsDirty",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)?
+                        .GetValue(layer);
+                    var lBounds = typeof(Robust.Client.GameObjects.SpriteComponent.Layer).GetField("Bounds",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)?
+                        .GetValue(layer);
+                    var drawn = typeof(Robust.Client.GameObjects.SpriteComponent.Layer).GetField("Drawn",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)?
+                        .GetValue(layer);
+                    sb.Append($" [L{li}] drawn={drawn} dirty={lBoundsDirty} bounds={lBounds}" +
+                              $" tex={layer.Texture?.Width ?? -1}x{layer.Texture?.Height ?? -1}" +
+                              $" rsi={(layer.ActualRsi?.Path.ToString() ?? "null")} st={layer.State}" +
+                              $" actual={(layer.ActualState != null)}");
+                    li++;
+                    if (li > 4) break;
+                }
+                sb.Append(';');
+                sb.Append(" before=").Append(Scan());
+
+                // Measure the world->grid-local conversion the tree queries actually use.
+                try
+                {
+                    var treeUid = sprite.TreeUid;
+                    if (treeUid is { } tu)
+                    {
+                        var worldM = xformSys.GetWorldMatrix(tu);
+                        var invM = xformSys.GetInvWorldMatrix(tu);
+                        sb.Append($" gridWorldM=({worldM.M11:F2},{worldM.M12:F2},{worldM.M21:F2},{worldM.M22:F2},{worldM.M31:F2},{worldM.M32:F2})" +
+                                  $" invM=({invM.M11:F2},{invM.M12:F2},{invM.M21:F2},{invM.M22:F2},{invM.M31:F2},{invM.M32:F2})");
+                        var sampleWorldTop = new Box2(pos.X - 0.02f, pos.Y + 2.0f - 0.005f, pos.X + 0.02f, pos.Y + 2.0f + 0.005f);
+                        var convertedTop = invM.TransformBox(sampleWorldTop);
+                        sb.Append($" thinBox@dy+2 conv={convertedTop}");
+                        var hitTop = false;
+                        foreach (var e in spriteTree.QueryAabb(mapId, sampleWorldTop))
+                            if (e.Uid == uid) { hitTop = true; break; }
+                        sb.Append($" hitTop={hitTop}");
+                    }
+                }
+                catch (Exception e4)
+                {
+                    sb.Append($" mtxErr={e4.GetType().Name}:{e4.Message}");
+                }
+
+                // Compare the sprite's own Tree reference against the grid's actual queryable tree.
+                try
+                {
+                    if (sprite.TreeUid is { } tu && entMan.TryGetComponent<Robust.Client.ComponentTrees.SpriteTreeComponent>(tu, out var treeComp))
+                    {
+                        var same = ReferenceEquals(treeComp.Tree, sprite.Tree);
+                        sb.Append($" gridTreeSameRef={same}");
+                        if (!same && sprite.Tree != null)
+                        {
+                            // Scan the sprite's OWN (possibly orphaned) tree directly.
+                            var orphans = 0;
+                            var orphAny = false;
+                            for (var dy = -2.0f; dy <= 2.001f; dy += 0.1f)
+                            {
+                                var box = new Box2(pos.X - 0.02f, pos.Y + dy - 0.005f, pos.X + 0.02f, pos.Y + dy + 0.005f);
+                                var hit = false;
+                                foreach (var e in sprite.Tree.QueryAabb(box))
+                                    if (e.Uid == uid) { hit = true; break; }
+                                if (hit) { orphAny = true; orphans++; }
+                            }
+                            sb.Append($" orphanTreeHit={orphAny} count={orphans}");
+                        }
+                    }
+                    else
+                    {
+                        sb.Append($" noTreeCompOn={sprite.TreeUid}");
+                    }
+                }
+                catch (Exception e3)
+                {
+                    sb.Append($" treeCmpErr={e3.GetType().Name}");
+                }
+
+                DumpProxies(sb, sprite, "proxiesBefore");
+
+                spriteTree.QueueTreeUpdate(uid, sprite);
+                spriteTree.UpdateTreePositions();
+                sb.Append(" after=").Append(Scan());
+                sb.Append($" queuedNow={sprite.TreeUpdateQueued} treeUidNow={sprite.TreeUid}");
+                DumpProxies(sb, sprite, "proxiesAfter");
+            }
+            catch (Exception e)
+            {
+                sb.Append($" ERR {e.GetType().Name}: {e.Message} {e.StackTrace}");
+            }
+            return sb.ToString();
+        }
+
+        private static void DumpProxies(System.Text.StringBuilder sb,
+            Robust.Client.GameObjects.SpriteComponent sprite, string label)
+        {
+            try
+            {
+                if (sprite.Tree == null)
+                {
+                    sb.Append($" {label}=none;");
+                    return;
+                }
+
+                var tree = sprite.Tree;
+                var nodeLookupField = tree.GetType().GetField("_nodeLookup",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var lookup = nodeLookupField?.GetValue(tree) as
+                    System.Collections.IDictionary;
+                if (lookup == null)
+                {
+                    sb.Append($" {label}=unavailable;");
+                    return;
+                }
+
+                var mine = 0;
+                var total = 0;
+                var b2Field = tree.GetType().GetField("_b2Tree");
+                var b2 = b2Field?.GetValue(tree);
+                var getFat = b2?.GetType().GetMethod("GetFatAabb");
+                foreach (System.Collections.DictionaryEntry de in lookup)
+                {
+                    total++;
+                    var entry = de.Key;
+                    var uidProp = entry.GetType().GetProperty("Uid");
+                    if (uidProp?.GetValue(entry) is not Robust.Shared.GameObjects.EntityUid eUid ||
+                        eUid != sprite.Owner)
+                        continue;
+
+                    mine++;
+                    var proxy = de.Value;
+                    var aabbObj = getFat?.Invoke(b2, new object?[] { proxy });
+                    sb.Append($" {label}[{mine}]proxy={proxy} aabb={aabbObj}");
+                }
+
+                sb.Append($" ({mine}/{total} proxies);");
+
+                // Full internal-node invariant check: every internal node's aabb/height must equal the
+                // union/height of its children, otherwise the tree traversal is inconsistent with its
+                // leaf data and queries miss/phantom-hit entities.
+                if (b2 != null)
+                {
+                    var nodesField = b2.GetType().GetField("_nodes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    var nodesArr = nodesField?.GetValue(b2) as System.Array;
+                    if (nodesArr != null)
+                    {
+                        var elemType = nodesArr.GetType().GetElementType()!;
+                        var fAabb = elemType.GetField("Aabb");
+                        var fChild1 = elemType.GetField("Child1");
+                        var fChild2 = elemType.GetField("Child2");
+                        var fHeight = elemType.GetField("Height");
+                        var fLeaf = elemType.GetProperty("IsLeaf");
+                        var rootF = b2.GetType().GetField("_root", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                        int ProxyToInt(object? proxy)
+                        {
+                            if (proxy == null) return -1;
+                            var v = proxy.GetType().GetField("_value", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                            return v != null ? (int)v.GetValue(proxy)! : -1;
+                        }
+                        var rootVal = rootF != null ? ProxyToInt(rootF.GetValue(b2)) : -1;
+
+                        int Walk(int idx, ref int bad, ref string badText)
+                        {
+                            if (idx < 0 || idx >= nodesArr.Length) return -1000;
+                            var n = nodesArr.GetValue(idx)!;
+                            var isLeaf = (bool)(fLeaf?.GetValue(n) ?? false);
+                            var h = (short)(fHeight?.GetValue(n) ?? (short)0);
+                            if (isLeaf)
+                                return 0;
+
+                            var c1 = ProxyToInt(fChild1?.GetValue(n));
+                            var c2 = ProxyToInt(fChild2?.GetValue(n));
+                            var h1 = Walk(c1, ref bad, ref badText);
+                            var h2 = Walk(c2, ref bad, ref badText);
+                            var a1 = (Box2)fAabb?.GetValue(nodesArr.GetValue(c1)!)!;
+                            var a2 = (Box2)fAabb?.GetValue(nodesArr.GetValue(c2)!)!;
+                            var expected = a1.Union(a2);
+                            var actual = (Box2)fAabb?.GetValue(n)!;
+                            var hExp = (short)(Math.Max(h1, h2) + 1);
+                            if (actual != expected || h != hExp)
+                            {
+                                bad++;
+                                if (badText.Length < 500)
+                                    badText += $" [n{idx} aabb={actual} want={expected} h={h} want={hExp} c1={c1} c2={c2}]";
+                            }
+                            return Math.Max(h1, h2) + 1;
+                        }
+
+                        var bad = 0;
+                        var badText = "";
+                        _ = Walk(rootVal, ref bad, ref badText);
+                        sb.Append($" {label}INVARS bad={bad} root={rootVal}{badText};");
+
+                        // Enumerate ALL leaves in the node pool (including any leaked/orphaned proxies
+                        // that are no longer in _nodeLookup) and compare counts; report leaves whose
+                        // UserData resolves to the audited entity but that are not its live proxy.
+                        var fUserData = elemType.GetField("UserData");
+                        var leafCount = 0;
+                        var orphanForEntity = 0;
+                        var lookupKeys = new System.Collections.Generic.HashSet<int>();
+                        foreach (System.Collections.DictionaryEntry de in lookup)
+                        {
+                            var kUid = de.Key.GetType().GetProperty("Uid")?.GetValue(de.Key);
+                            var kV = kUid?.GetType().GetField("_value") is System.Reflection.FieldInfo kf ? kf : kUid?.GetType().GetField("Id");
+                            var kInt = kV != null ? (int)kV.GetValue(kUid)! : -1;
+                            lookupKeys.Add(kInt);
+                        }
+
+                        for (var i = 0; i < nodesArr.Length; i++)
+                        {
+                            var n = nodesArr.GetValue(i)!;
+                            var isLeaf = (bool)(fLeaf?.GetValue(n) ?? false);
+                            if (!isLeaf) continue;
+                            leafCount++;
+                            var ud = fUserData?.GetValue(n);
+                            // UserData is a ComponentTreeEntry<SpriteComponent>; get its Uid.
+                            var udUidObj = ud?.GetType().GetProperty("Uid")?.GetValue(ud);
+                            var udUid = -1;
+                            if (udUidObj != null)
+                            {
+                                var vF = udUidObj.GetType().GetField("_value") is System.Reflection.FieldInfo vf2 ? vf2 : udUidObj.GetType().GetField("Id");
+                                udUid = vF != null ? (int)vF.GetValue(udUidObj)! : -1;
+                            }
+
+                            if (udUid == sprite.Owner.Id && !lookupKeys.Contains(i))
+                            {
+                                orphanForEntity++;
+                                var aabbObj2 = fAabb?.GetValue(n);
+                                if (orphanForEntity <= 3)
+                                    sb.Append($" ORPHAN[i={i} aabb={aabbObj2}]");
+                            }
+                        }
+
+                        sb.Append($" {label}leaves={leafCount} lookup={total} orphansForEntity={orphanForEntity};");
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                sb.Append($" {label}=ERR({e.GetType().Name}: {e.Message});");
+            }
+        }
+
+        /// <summary>Runtime diagnostic: maps the sprite-tree's STORED AABB for an entity by scanning
+        /// thin QueryAabb boxes around its true world position and marking where the tree still returns
+        /// it. A mismatch against the true position means the tree bounds are stale/wrong (clicks then
+        /// only register where the stale bounds overlap the 1x1 click query box).</summary>
+        [JSInvokable]
+        public static string GetTreeBoundsDiag(int uidArg)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var xformSys = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>();
+                var spriteTree = entMan.System<Robust.Client.ComponentTrees.SpriteTreeSystem>();
+                var uid = new Robust.Shared.GameObjects.EntityUid(uidArg);
+                if (!uid.IsValid() || !entMan.EntityExists(uid))
+                    return "no-such-entity";
+
+                var pos = xformSys.GetWorldPosition(uid);
+                var mapId = xformSys.GetMapId(uid);
+                sb.Append($"uid={uid} world=({pos.X:F3},{pos.Y:F3})");
+
+                bool Hits(float cx, float cy, float hw, float hh)
+                {
+                    var box = new Box2(cx - hw, cy - hh, cx + hw, cy + hh);
+                    foreach (var e in spriteTree.QueryAabb(mapId, box))
+                        if (e.Uid == uid)
+                            return true;
+                    return false;
+                }
+
+                sb.Append(" vert(-2..+2m step .05 from centre): ");
+                for (var dy = -2.0f; dy <= 2.001f; dy += 0.05f)
+                    sb.Append(Hits(pos.X, pos.Y + dy, 0.02f, 0.005f) ? '^' : '.');
+
+                sb.Append(" horiz: ");
+                for (var dx = -2.0f; dx <= 2.001f; dx += 0.05f)
+                    sb.Append(Hits(pos.X + dx, pos.Y, 0.005f, 0.02f) ? '^' : '.');
+            }
+            catch (Exception e)
+            {
+                sb.Append($" ERR {e.GetType().Name}: {e.Message}");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Runtime diagnostic: replicates ClickableSystem.CheckClick for the entity under the
+        /// given screen point, dumping every intermediate (sprite local pos, per-layer state, direction,
+        /// animation frame, sampled image position, click-map atlas offset, occlusion result, and the
+        /// atlas region the RENDERER uses for the same layer) so click-vs-render mismatch is measurable.
+        /// </summary>
+        [JSInvokable]
+        public static string GetClickMapDiag(double x, double y)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var ui = IoCManager.Resolve<Robust.Client.UserInterface.IUserInterfaceManagerInternal>();
+                var scr = new Robust.Shared.Map.ScreenCoordinates(
+                    new System.Numerics.Vector2((float)x, (float)y), new WindowId(1));
+                var control = ui.MouseGetControl(scr);
+                sb.Append($"control={control?.GetType().Name ?? "none"}");
+                if (control is not Robust.Client.UserInterface.CustomControls.IViewportControl vp)
+                {
+                    sb.Append(" (not viewport)");
+                    return sb.ToString();
+                }
+
+                var map = vp.ScreenToMap(scr.Position);
+                sb.Append($" map=({map.Position.X:F3},{map.Position.Y:F3}) mapId={map.MapId}");
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var gps = IoCManager.Resolve<IStateManager>().CurrentState as Content.Client.Gameplay.GameplayStateBase;
+                var uid = gps?.GetClickedEntity(map);
+                sb.Append($" ent={uid?.ToString() ?? "none"}");
+
+                // Run the REAL CheckClick on every entity the click query would consider, plus our
+                // replicated intermediates, so a divergence between the two is directly visible.
+                var clickables = entMan.System<Content.Client.Clickable.ClickableSystem>();
+                var spriteTree = entMan.System<Robust.Client.ComponentTrees.SpriteTreeSystem>();
+                var curEye = IoCManager.Resolve<Robust.Client.Graphics.IEyeManager>().CurrentEye;
+                if (curEye != null)
+                {
+                    var treeEnts = spriteTree.QueryAabb(map.MapId,
+                        Robust.Shared.Maths.Box2.CenteredAround(map.Position, new System.Numerics.Vector2(1, 1)));
+                    var n = 0;
+                    foreach (var te in treeEnts)
+                    {
+                        if (n++ > 20) break;
+                        var realOk = clickables.CheckClick((te.Uid, null, te.Component, te.Transform),
+                            map.Position, curEye, true, out var dd, out var ro, out var bot);
+                        var snapPos = te.Transform != null
+                            ? entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>()
+                                .GetWorldPosition(te.Transform)
+                            : default;
+                        var livePos = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>()
+                            .GetWorldPosition(te.Uid);
+                        var liveXform = entMan.GetComponent<Robust.Shared.GameObjects.TransformComponent>(te.Uid);
+                        var sameRef = ReferenceEquals(te.Transform, liveXform);
+                        sb.Append($" q[{entMan.GetComponent<Robust.Shared.GameObjects.MetaDataComponent>(te.Uid).EntityPrototype?.ID ?? "?"}#{te.Uid}" +
+                                  $" real={realOk} snap=({snapPos.X:F2},{snapPos.Y:F2}) live=({livePos.X:F2},{livePos.Y:F2})" +
+                                  $" sameXformRef={sameRef}]");
+                    }
+                    sb.Append($" queried={n}");
+                }
+
+                if (uid == null)
+                {
+                    // No clickable entity resolved here — still probe the nearest plastic-like entity
+                    // so we can see WHY (real CheckClick vs click-map sampling at several tex points).
+                    var xformSys0 = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>();
+                    Robust.Shared.GameObjects.EntityUid? nearest = null;
+                    var nearestD = float.MaxValue;
+                    var q0 = entMan.EntityQueryEnumerator<Robust.Client.GameObjects.SpriteComponent,
+                        Robust.Shared.GameObjects.TransformComponent,
+                        Robust.Shared.GameObjects.MetaDataComponent>();
+                    while (q0.MoveNext(out var u0, out var _s0, out var xf0, out var m0))
+                    {
+                        var pid = m0.EntityPrototype?.ID ?? "";
+                        if (!pid.Contains("SheetPlastic", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        var p0 = xformSys0.GetWorldPosition(u0);
+                        var d0 = System.Numerics.Vector2.DistanceSquared(p0, map.Position);
+                        if (d0 < nearestD && d0 < 9f)
+                        {
+                            nearestD = d0;
+                            nearest = u0;
+                        }
+                    }
+
+                    if (nearest != null)
+                        uid = nearest;
+                    else
+                        return sb.ToString();
+                    sb.Append($" probing-nearest=#{uid}");
+                }
+
+                var sprite = entMan.GetComponent<Robust.Client.GameObjects.SpriteComponent>(uid.Value);
+                var xform = entMan.GetComponent<Robust.Shared.GameObjects.TransformComponent>(uid.Value);
+                var transforms = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>();
+                var sprites = entMan.System<Robust.Client.GameObjects.SpriteSystem>();
+                var clickMaps = IoCManager.Resolve<Content.Client.Clickable.IClickMapManager>();
+                var eye = IoCManager.Resolve<Robust.Client.Graphics.IEyeManager>().CurrentEye;
+                var worldPos = map.Position;
+
+                var (spritePos, spriteRot) = transforms.GetWorldPositionRotation(xform);
+                var relativeRotation = (spriteRot + (eye?.Rotation ?? Angle.Zero)).Reduced().FlipPositive();
+                sb.Append($" relRot={relativeRotation.Theta:F3}");
+
+                System.Numerics.Matrix3x2.Invert(sprite.LocalMatrix, out var invSpriteMatrix);
+                var cardinalSnapping = sprite.SnapCardinals ? relativeRotation.GetCardinalDir().ToAngle() : Angle.Zero;
+                var entityXform = Matrix3Helpers.CreateInverseTransform(
+                    spritePos, sprite.NoRotation ? -(eye?.Rotation ?? Angle.Zero) : spriteRot - cardinalSnapping);
+                var localPos = System.Numerics.Vector2.Transform(
+                    System.Numerics.Vector2.Transform(worldPos, entityXform), invSpriteMatrix);
+                sb.Append($" localPos=({localPos.X:F3},{localPos.Y:F3}) rsi={sprite.BaseRSI?.Path}");
+
+                var ppm = Robust.Client.Graphics.EyeManager.PixelsPerMeter;
+                var idx = 0;
+                foreach (var layer in sprite.AllLayers)
+                {
+                    sb.Append($" [L{idx}]");
+                    idx++;
+                    if (layer is not Robust.Client.GameObjects.SpriteComponent.Layer l ||
+                        !sprites.IsVisible(l))
+                    {
+                        sb.Append(" hidden");
+                        continue;
+                    }
+
+                    if (l.Texture != null)
+                    {
+                        var imagePos = (Vector2i)(localPos * ppm *
+                            new System.Numerics.Vector2(1, -1) + l.Texture.Size / 2f);
+                        sb.Append($" tex={l.Texture.GetType().Name}({l.Texture.Width}x{l.Texture.Height})" +
+                                  $" imgPos={imagePos} occl={clickMaps.IsOccluding(l.Texture, imagePos)}");
+                        if (l.Texture is Robust.Client.Graphics.AtlasTexture at)
+                        {
+                            var src = at.SourceTexture;
+                            var n = at.NormalizedSubRegion;
+                            sb.Append($" region=[{n.Left * src.Width:F0},{n.Top * src.Height:F0}-" +
+                                      $"{n.Right * src.Width:F0},{n.Bottom * src.Height:F0}]");
+                        }
+                    }
+
+                    if (l.ActualRsi is not { } rsi || !rsi.TryGetState(l.State, out var rsiState))
+                    {
+                        sb.Append(" noRsiState");
+                        continue;
+                    }
+
+                    var dir = Robust.Client.GameObjects.SpriteComponent.Layer.GetDirection(
+                        rsiState.RsiDirections, relativeRotation);
+                    l.GetLayerDrawMatrix(dir, out var matrix);
+                    System.Numerics.Matrix3x2.Invert(matrix, out var inverseMatrix);
+                    var layerLocal = System.Numerics.Vector2.Transform(localPos, inverseMatrix);
+                    var layerImagePos = (Vector2i)(layerLocal * ppm *
+                        new System.Numerics.Vector2(1, -1) + rsiState.Size / 2f);
+                    dir = dir.OffsetRsiDir(l.DirOffset);
+
+                    var occl = clickMaps.IsOccluding(l.ActualRsi, l.State, dir, l.AnimationFrame, layerImagePos);
+                    sb.Append($" st={l.State}({rsiState.Size.X}x{rsiState.Size.Y}) dir={dir} frame={l.AnimationFrame}" +
+                              $" imgPos={layerImagePos} occl={occl}");
+
+                    // Probe the click map at fixed tex points to compare with the cell dump.
+                    sb.Append(" probes:");
+                    foreach (var (px, py) in new[] { (8, 8), (16, 8), (22, 8), (8, 16), (16, 16), (8, 21), (22, 21), (16, 24), (16, 28) })
+                        sb.Append($" ({px},{py})={clickMaps.IsOccluding(l.ActualRsi, l.State, dir, l.AnimationFrame, new Vector2i(px, py))}");
+                    if (clickMaps.TryDiagOffset(
+                            l.ActualRsi, l.State, dir, l.AnimationFrame, out var off, out var atlasSize))
+                    {
+                        sb.Append($" cmOffset={off} atlas={atlasSize.X}x{atlasSize.Y}" +
+                                  $" cmSampleAbs=({layerImagePos.X + off.X},{layerImagePos.Y + off.Y})");
+                    }
+
+                    // The atlas region the RENDER path resolves for the same state/dir/frame.
+                    var frameTex = rsiState.GetFrame(dir, l.AnimationFrame);
+                    if (frameTex is Robust.Client.Graphics.AtlasTexture fat)
+                    {
+                        var fsrc = fat.SourceTexture;
+                        var fn = fat.NormalizedSubRegion;
+                        sb.Append($" renderRegion=[{fn.Left * fsrc.Width:F0},{fn.Top * fsrc.Height:F0}-" +
+                                  $"{fn.Right * fsrc.Width:F0},{fn.Bottom * fsrc.Height:F0}] src={fsrc.Width}x{fsrc.Height}");
+                    }
+                    else
+                    {
+                        sb.Append($" renderTex={frameTex?.GetType().Name ?? "null"}");
+                    }
+
+                    sb.Append(" cell=").Append(clickMaps.DiagDumpCell(l.ActualRsi, l.State, dir, l.AnimationFrame));
+                }
+            }
+            catch (Exception e)
+            {
+                sb.Append($" ERR {e.GetType().Name}: {e.Message}");
+            }
+            return sb.ToString();
+        }
 
         /// <summary>Runtime diagnostic: runs the real world-click pipeline for a screen point
         /// (UI hit test → ScreenToMap → clickable entity) so click-registration problems can be
@@ -756,6 +1795,123 @@ public static partial class FrameDriver
             catch (Exception e)
             {
                 sb.Append($"ERR {e.GetType().Name}: {e.Message}");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>Runtime diagnostic: for entities whose prototype id contains the given text (within
+        /// 10 m of the player), report the world position, the sprite's world AABB (the same bounds the
+        /// click path uses), and the on-screen pixel rect via the main viewport control's WorldToScreen.
+        /// Also round-trips the sprite centre through PixelToMap to expose input-vs-render misalignment.
+        /// Used to diagnose world clicks that register in some spots but not others.</summary>
+        [JSInvokable]
+        public static string GetSpriteRectDiag(string proto)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var entMan = IoCManager.Resolve<Robust.Shared.GameObjects.IEntityManager>();
+                var xformSys = entMan.System<Robust.Shared.GameObjects.SharedTransformSystem>();
+                var eyeMgr = IoCManager.Resolve<Robust.Client.Graphics.IEyeManager>();
+                var vp = eyeMgr.MainViewport;
+                if (vp == null)
+                    return "no-main-viewport";
+
+                var vpControl = vp as Robust.Client.UserInterface.Control;
+                sb.Append($"vp={vp.GetType().Name} global={vpControl?.GlobalPixelPosition} pixSize={vpControl?.PixelSize}");
+                var ivp = vp as Robust.Client.UserInterface.CustomControls.IViewportControl;
+                var w2s = System.Numerics.Matrix3x2.Identity;
+                if (ivp != null)
+                {
+                    w2s = ivp.GetWorldToScreenMatrix();
+                    sb.Append($" w2sM=[{w2s.M11:F3},{w2s.M12:F3};{w2s.M31:F1},{w2s.M32:F1}]");
+                }
+                if (Robust.Client.Graphics.Clyde.ClydeWebGL.Current is { } cc)
+                {
+                    sb.Append($" diagUsedCtrlMtx={cc.DiagUsedControlMatrix}");
+                    var m = cc.DiagWorldToPixel;
+                    sb.Append($" renderM=[{m.M11:F2},{m.M12:F2};{m.M21:F2},{m.M22:F2};{m.M31:F1},{m.M32:F1}] valid={cc.DiagWorldToPixelValid}");
+                }
+                try
+                {
+                    var eyeDiag = eyeMgr.CurrentEye;
+                    if (eyeDiag != null)
+                        sb.Append($" eye=({eyeDiag.Position.Position.X:F3},{eyeDiag.Position.Position.Y:F3}) rot={eyeDiag.Rotation.Theta:F3} zoom={eyeDiag.Zoom.X:F2} off=({eyeDiag.Offset.X:F2},{eyeDiag.Offset.Y:F2})");
+                }
+                catch (Exception e2)
+                {
+                    sb.Append($" eyeErr={e2.GetType().Name}");
+                }
+                sb.Append(';');
+
+                System.Numerics.Vector2 playerPos = default;
+                var havePlayer = false;
+                var player = IoCManager.Resolve<Robust.Client.Player.IPlayerManager>().LocalPlayer;
+                if (player != null && player.ControlledEntity is { } ce)
+                {
+                    playerPos = xformSys.GetWorldPosition(ce);
+                    havePlayer = true;
+                }
+
+                var sprites = entMan.System<Robust.Client.GameObjects.SpriteSystem>();
+                var eye = eyeMgr.CurrentEye;
+                var count = 0;
+                var query = entMan.EntityQueryEnumerator<Robust.Client.GameObjects.SpriteComponent,
+                    Robust.Shared.GameObjects.TransformComponent,
+                    Robust.Shared.GameObjects.MetaDataComponent>();
+                while (query.MoveNext(out var uid, out var sprite, out var xform, out var meta) && count < 6)
+                {
+                    var id = meta.EntityPrototype?.ID ?? "?";
+                    if (!id.Contains(proto ?? "", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var pos = xformSys.GetWorldPosition(uid);
+                    if (havePlayer && System.Numerics.Vector2.DistanceSquared(pos, playerPos) > 100f)
+                        continue;
+
+                    count++;
+                    var rot = xformSys.GetWorldRotation(uid);
+                    var bounds = sprites.CalculateBounds((uid, sprite), pos, rot, eye?.Rotation ?? Angle.Zero);
+                    sb.Append($" [{id}] uid={uid} world=({pos.X:F3},{pos.Y:F3})" +
+                              $" aabb=({bounds.Box.Left:F2},{bounds.Box.Bottom:F2})-({bounds.Box.Right:F2},{bounds.Box.Top:F2})");
+                    if (ivp != null)
+                    {
+                        var tl = System.Numerics.Vector2.Transform(bounds.TopLeft, w2s);
+                        var br = System.Numerics.Vector2.Transform(bounds.BottomRight, w2s);
+                        sb.Append($" screenTL=({tl.X:F1},{tl.Y:F1}) screenBR=({br.X:F1},{br.Y:F1})");
+
+                        // Round-trip: screen centre -> PixelToMap -> WorldToScreen. If the input path's
+                        // world position maps back to a different pixel, clicks cannot line up with renders.
+                        var centre = new System.Numerics.Vector2((tl.X + br.X) / 2f, (tl.Y + br.Y) / 2f);
+                        var map = ivp.PixelToMap(centre);
+                        var back = ivp.WorldToScreen(map.Position);
+                        sb.Append($" centre=({centre.X:F1},{centre.Y:F1}) map=({map.Position.X:F3},{map.Position.Y:F3})" +
+                                  $" back=({back.X:F1},{back.Y:F1})");
+                    }
+                }
+
+                if (count == 0)
+                    sb.Append(" none-matching");
+
+                // Fixed-point round-trip probes across the screen: PixelToMap then WorldToScreen back.
+                if (ivp != null)
+                {
+                    var size = Robust.Client.Graphics.Clyde.ClydeWebGL.Current?.ScreenSize ?? new Vector2i(1280, 720);
+                    sb.Append(" | roundtrip:");
+                    foreach (var (dx, dy) in new[] { (0, 0), (0, -200), (0, 200), (-200, 0), (200, 0) })
+                    {
+                        var p = new System.Numerics.Vector2(size.X / 2f + dx, size.Y / 2f + dy);
+                        var map = ivp.PixelToMap(p);
+                        var back = ivp.WorldToScreen(map.Position);
+                        var dxr = back.X - p.X;
+                        var dyr = back.Y - p.Y;
+                        sb.Append($" ({p.X:F0},{p.Y:F0})->({map.Position.X:F2},{map.Position.Y:F2})->({back.X:F1},{back.Y:F1}) d=({dxr:F1},{dyr:F1})");
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                sb.Append($" ERR {e.GetType().Name}: {e.Message}");
             }
             return sb.ToString();
         }

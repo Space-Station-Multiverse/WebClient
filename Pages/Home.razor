@@ -108,14 +108,32 @@
             var noBoot = Nav.Uri.Contains("noboot=1");
             var renderTest = Nav.Uri.Contains("rendertest=1");
             var netTest = Nav.Uri.Contains("nettest=1");
-            // Web playability: skip the huge one-shot RSI/texture preload for the paths that need to
-            // reach gameplay quickly (autoconnect) or render a synthetic world (worldtest). Sprites
-            // then load on demand. Set BEFORE boot so the StartupContinue preload is actually skipped.
-            var skipPreload = Nav.Uri.Contains("autoconnect=1") || Nav.Uri.Contains("worldtest=");
+            // Web load speed: skip the one-shot RSI/texture preload BY DEFAULT. In-browser it is the
+            // single largest boot cost (~30s here) and its parallel pass intermittently deadlocks on
+            // this threaded wasm runtime; sprites load on demand instead (the proven ?autoconnect/
+            // ?worldtest path). Opt back into the desktop-style preload with ?preload=1. Set BEFORE
+            // boot so StartupContinue's preload step is actually skipped.
+            var skipPreload = !Nav.Uri.Contains("preload=1");
 
             // Renderer must be usable before textures can be created; init it first for rendertest.
             WebGlBridge.SetRuntime(JS);
             SSMV.WebClient.Audio.WebAudioBridge.SetRuntime(JS);
+
+            // Web load-speed knob: ?threads=N (1..4, default 1 = stable) sets the parallel process
+            // count used during the boot. Prototype instantiation / serialization setup use TPL
+            // Parallel.For*, which the engine bounds via thread.parallel_count -> ThreadPool cap;
+            // desktop runs these across all cores. The 2nd wasm thread can roughly halve the
+            // prototype/serialization steps but is occasionally flaky on this runtime, so it is
+            // opt-in (?threads=2). See PERF.md.
+            if (GetQueryParam("threads") is { } tp && int.TryParse(tp, out var tn))
+                EngineBootProbe.RequestedParallelCount = Math.Clamp(tn, 1, 4);
+
+            // Web prototype baking: ?bake=1 records the parsed prototype documents during this boot
+            // (JSExposes them as window.__ssmvBakedCaptureB64 on completion) so tooling can ship them
+            // as a baked pack or cache them. The ENGINE consumes a shipped "/prototypes.baked" in the
+            // content pack automatically (see ClientPrototypeManager.LoadDefaultPrototypes).
+            if (Nav.Uri.Contains("bake=1"))
+                await JS.InvokeVoidAsync("SSMVWebGL.enableBakedCapture");
 
             // The web-only main menu (Content.Client.WebMainScreen) connects through these hooks:
             // giving it the page-derived game-server target and a way to install the browser
@@ -323,7 +341,9 @@
                 }
                 EngineBootProbe.LoadingInProgress = false;
             }
-            EngineBootProbe.EnsureSafeParallelism();
+            // The boot (which benefits from the higher load-time parallelism) is done; restore the
+            // original single-threaded gameplay behaviour to avoid changing runtime perf/risk.
+            EngineBootProbe.EnsureSafeParallelism(1);
             _showDiagnostics = _showDiagnostics || HasErrors();
             StateHasChanged();
 

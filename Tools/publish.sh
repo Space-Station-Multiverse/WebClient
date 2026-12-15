@@ -56,6 +56,14 @@ dotnet run --project Tools/PruneTerraFX/PruneTerraFX.csproj -c Release --no-laun
 echo "[publish] dotnet publish -c Release (WebAssembly)..."
 dotnet publish -c Release -o bin/publish SSMV.WebClient.csproj
 
+# Native prototype bake: produce the pre-parsed "prototypes.baked" OFF-BROWSER (native JIT) so every
+# shipped pack skips the ~20s in-browser YAML prototype parse. Must run AFTER the engine rebuild
+# (the baker references bin/Client, which is refreshed above) and BEFORE make_content_pack (which
+# includes prototypes.baked into the pack). The client consumes it automatically if present.
+echo "[publish] baking prototypes (native, offline)..."
+dotnet run --project Tools/PrototypeBaker/PrototypeBaker.csproj -c Release --no-launch-profile -- \
+    "bin/publish/wwwroot/content/prototypes.baked" ".."
+
 echo "[publish] regenerating content pack..."
 python3 Tools/make_content_pack.py .. bin/publish/wwwroot/content/contentpack.zip
 

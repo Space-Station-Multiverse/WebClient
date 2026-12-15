@@ -147,11 +147,24 @@ needed). To auto-connect to a server over the game WebSocket, add `?autoconnect=
 - `?noboot=1`: render-only (no engine boot).
 - `?rendertest=1`: minimal IoC + synthesized render test scene (fast; verifies textures/glyphs/rects).
 - `?bare=1`: hide the diagnostics panel.
+- `?preload=1`: opt back into the desktop-style one-shot RSI/texture preload (see below).
+- `?threads=N` (1..4, default 1): load-time parallel-process override (see below).
 
-> The `?autoconnect=1` and `?worldtest=1` paths automatically skip the one-shot RSI/texture preload
-> (`res.texturepreloadingenabled=false` set **before** boot) so they reach gameplay much faster and
-> with far less wasm memory — sprites then load on demand. A plain default boot still preloads as
-> upstream does.
+> The one-shot RSI/texture preload is now skipped **by default** (`?preload=1` opts back in): in the
+> browser it is the single largest boot cost (~30s) and its parallel pass intermittently deadlocks on
+> this threaded wasm runtime. Sprites load on demand instead (the same path `?autoconnect`/`?worldtest`
+> have always used) — verified reachable and functional. GPU memory is far lower as a side effect.
+
+> **Load speed:** the engine's prototype instantiation, serialization setup and texture preload use
+> TPL/PLINQ parallel work (`Parallel.For`, `AsParallel`, `Parallel.ForEach`) that the desktop runs
+> across all cores. The web forced this to **one** thread (`ThreadPool.SetMaxThreads(1,1)` in
+> `Program.cs` + `thread.parallel_count=1`) — the main reason the web load is so much slower than
+> desktop beyond raw wasm cost. `?threads=2` raises this during the boot (the 2nd wasm thread roughly
+> halves the prototype/serialization steps when it runs) and is applied correctly before startup
+> (`EngineBootProbe.EnsureSafeParallelism`), then restored to 1 after the boot. It is opt-in because
+> heavier use of the 2nd wasm worker can intermittently race the mono-wasm runtime (hangs) — if a
+> `?threads=2` boot ever freezes, fall back to `?threads=1`.
+> (Race condition identified as likely due to these dotnet wasm bugs: [1](https://github.com/dotnet/runtime/issues/133984) & [2](https://github.com/dotnet/runtime/issues/129900))
 
 For the instant transport/login test path there is also `?nettest=1` (minimal boot + real NetManager
 connect + log-in, used by the harness to verify the wire).

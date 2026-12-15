@@ -36,6 +36,22 @@ public static class EngineBootProbe
     [JSInvokable("IsBootComplete")]
     public static bool IsBootComplete() => BootComplete;
 
+    /// <summary>Web prototype baking: feed pre-parsed (baked) prototype documents before the boot
+    /// so <c>LoadDirectory</c> skips the expensive YAML parse. Called only when a baked cache / pack
+    /// is available; otherwise the normal YAML path runs.</summary>
+    [JSInvokable("SetBakedPrototypes")]
+    public static void SetBakedPrototypes(byte[] data) => Robust.Shared.Prototypes.PrototypeBaking.SetBakedData(data);
+
+    /// <summary>Web prototype baking: start recording the parsed prototype documents during this
+    /// boot so they can be shipped as a baked pack / cached for the next load.</summary>
+    [JSInvokable("EnableBakedCapture")]
+    public static void EnableBakedCapture() => Robust.Shared.Prototypes.PrototypeBaking.CaptureEnabled = true;
+
+    /// <summary>Web prototype baking: retrieve the documents captured during this boot (see
+    /// EnableBakedCapture), for caching/shipping.</summary>
+    [JSInvokable("GetBakedCapture")]
+    public static byte[]? GetBakedCapture() => Robust.Shared.Prototypes.PrototypeBaking.GetCapturedData();
+
     /// <summary>Reflective access to the engine's internal LoadingScreenManager so the web loader
     /// can report the same per-section progress the desktop loading bar shows. All lazy + guarded:
     /// if anything is missing the loader simply falls back to an indeterminate animation.</summary>
@@ -236,10 +252,18 @@ public static class EngineBootProbe
                 Report("Register preloaded content modules", $"ERROR {e.Message}");
             }
 
+            // Set the effective parallel process count BEFORE StartupContinue so ParallelManager
+            // (which runs inside it and re-applies the count to ThreadPool.SetMaxThreads) uses it.
+            // This is the web's main load-speed lever: prototype instantiation + serialization
+            // setup are TPL Parallel.For*, bounded by ThreadPool workers.
+
             var splash = gcType.GetMethod("StartupSystemSplash",
                 BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
             var splashOk = (bool)splash.Invoke(gc, new object?[] { go, null, false })!;
             Report("StartupSystemSplash", splashOk ? "ok" : "FAILED (startup returned false)");
+            // After the splash the engine has registered its CVars (incl. thread.parallel_count), so
+            // now the cvar CAN be set (and ParallelManager will apply it during StartupContinue).
+            EnsureSafeParallelism();
             if (splashOk)
             {
                 // Web renderer/UI consistency: the browser draws the UI into a fixed 1280x720
@@ -563,24 +587,55 @@ public static class EngineBootProbe
         }
     }
 
+    /// <summary>Web-only parallel-process override used during the boot. The engine's
+    /// <c>ParallelManager</c> derives its process count from <c>thread.parallel_count</c> AND
+    /// re-applies it to <c>ThreadPool.SetMaxThreads</c>, which is what actually bounds the TPL
+    /// <c>Parallel.For</c> work the engine uses for prototype instantiation and serialization
+    /// setup. The desktop uses N cores; the web build was forcing 1 (and the 1-thread ThreadPool),
+    /// which serialized those load steps. <c>?threads=</c> sets this (default 1 for stability —
+    /// using the second wasm thread is a real speedup but can intermittently race the mono-wasm
+    /// runtime; see PERF.md). Lower than the desktop, set via query knob.</summary>
+    public static int RequestedParallelCount = 1;
+
     /// <summary>
     /// Browser-WASM engine-compat fix: on wasm, <c>ThreadPool.GetAvailableThreads</c> can report 0,
     /// so the engine's <c>ParallelManager</c> sets <c>ParallelProcessCount = 0</c>. That makes every
     /// <c>Parallel.For(MaxDegreeOfParallelism = 0)</c> in the game (physics islands, sprite prep)
-    /// throw <c>ArgumentOutOfRangeException</c> repeatedly once in a round, and calls
-    /// <c>ThreadPool.SetMaxThreads(0, …)</c> which starves pool workers. Pin the parallel count to a
-    /// safe non-zero value for the web client (browser has only a couple of wasm workers anyway).
+    /// throw <c>ArgumentOutOfRangeException</c> repeatedly once in a round. Pin the parallel count
+    /// to a safe non-zero value for the web client. During the boot we additionally RAISE it
+    /// (prototype/serialization setup are TPL Parallel.For* and need pool workers to actually
+    /// parallelize — the engine's ParallelManager bounds them via ThreadPool.SetMaxThreads);
+    /// passing an explicit count (e.g. 1 after the boot) restores the original gameplay behaviour.
     /// </summary>
-    public static void EnsureSafeParallelism()
+    public static void EnsureSafeParallelism(int count = 0)
     {
+        var effective = count == 0 ? Math.Clamp(RequestedParallelCount, 1, 4) : Math.Clamp(count, 1, 4);
+
+        // Set the ThreadPool cap UNCONDITIONALLY first (must never be skipped): TPL Parallel/PLINQ
+        // work (prototype instantiation, serialization setup) is bounded by available pool workers,
+        // and the engine's ParallelManager re-applies its own count to this cap during startup.
+        try
+        {
+            System.Threading.ThreadPool.SetMinThreads(Math.Min(effective, 2), Math.Min(effective, 2));
+            System.Threading.ThreadPool.SetMaxThreads(effective, effective);
+            System.Threading.ThreadPool.GetAvailableThreads(out var avail, out _);
+            System.Console.WriteLine($"[parallel] thread.parallel_count={effective} threadPoolMax={effective} available={avail}");
+        }
+        catch (Exception e)
+        {
+            System.Console.WriteLine($"[parallel] ThreadPool set failed: {e.GetType().Name}: {e.Message}");
+        }
+
+        // Best-effort: align the engine's ParallelManager (it observes thread.parallel_count and
+        // re-applies it to ThreadPool.SetMaxThreads). Only works once engine CVars are registered.
         try
         {
             var cfg = IoCManager.Resolve<Robust.Shared.Configuration.IConfigurationManager>();
-            cfg.SetCVar(Robust.Shared.CVars.ThreadParallelCount, 1);
+            cfg.SetCVar(Robust.Shared.CVars.ThreadParallelCount, effective);
         }
         catch
         {
-            // IoC/configuration not ready yet; callers invoke this after boot.
+            // IoC/configuration not ready yet (e.g. before the engine registers CVars).
         }
     }
 

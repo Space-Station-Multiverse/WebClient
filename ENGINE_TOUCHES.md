@@ -600,3 +600,43 @@ ever fixed at the source, this cap becomes a no-op.)
   property. The verification above exercises the actual published browser runtime.
 
 *Update this file whenever an engine edit lands.*
+
+## Prototype baking (web load speed) — 2026-12
+
+Additive, upstreamable web-load-speed work. The slowest web boot step is parsing the content's
+prototype YAML into `DataNode`s (~21s measured in-browser; prototype instantiation + shared-channel
+`AfterDeserialization` hook dispatch are the next costs). Baking ships pre-parsed DataNodes so the
+client skips the parse entirely.
+
+- **`Robust.Shared/Prototypes/PrototypeBaking.cs` (new):** binary codec + capture/consume for
+  `DataNodeDocument`s (`?bake=1` on the web captures them; desktop/native can run the same code).
+  Fault-tolerant — corrupt/absent data falls back to normal YAML parsing.
+- **`Robust.Shared/Prototypes/PrototypeManager.YamlLoad.cs` (`LoadDirectory`):** when baked documents
+  exist for a file, use them instead of `DataNodeParser.ParseYamlStream`; also captures parsed
+  documents when baking is enabled. Baked data is only used for the initial load (hot-reloads still
+  re-read YAML).
+- **`Robust.Client/Prototypes/ClientPrototypeManager.cs` (`LoadDefaultPrototypes`):** consumes a
+  shipped `/prototypes.baked` from the resource mounts (content pack), else YAML as before.
+- **`[protoload]` phase timings** added temporarily around parse/merge/instantiate/hooks — useful
+  diagnostics; remove if unwanted.
+
+Known production gap: the current bake producer is the web client in capture mode (`?bake=1` →
+`window.__ssmvBakedCaptureB64`, saved to the pack dir before `make_content_pack.py`). A native
+off-browser baker (same engine code in a host process) is the proper long-term producer; `publish.sh`
+must bake *before* the pack step since it wipes `bin/publish`.
+
+## Prototype baking — native baker + codec fixes (2026-12, follow-up)
+
+- `PrototypeBaking.cs` codec now **preserves `DataNode.IsNull`** (YAML `null` values parse to
+  `ValueDataNode(IsNull=true)`; dropping it corrupted prototype deserialization and caused a gameplay
+  "entities disappear / exception" regression). Verified lossless via native round-trip of all
+  prototype documents.
+- `LoadDirectory` materializes the parsed YAML (the original lazy `using var reader` + deferred
+  `ParseYamlStream` was a latent reader-disposal bug).
+- **`Tools/PrototypeBaker`** (new): native, offline producer of `/prototypes.baked` (same file set +
+  `DataNodeParser`, `internStrings:true`); `publish.sh` runs it before the content pack so every
+  build ships a fresh bake. `?bake=1` browser capture remains as a fallback.
+- **Remaining milestone: skip hooks entirely** — bake instantiated (post-`AfterDeserialization`,
+  frozen) prototype objects so the ~12s instantiate + ~9s single-threaded hook dispatch no longer run
+  at all. Requires faithful serialization of non-`[DataField]` (hook-derived) state; risky, not yet
+  implemented.

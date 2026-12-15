@@ -171,6 +171,17 @@ def main() -> int:
                     zf.write(full, arc)
                     count += 1
 
+    # Web prototype baking: if a pre-parsed prototype file was produced (e.g. by a bake step writing
+    # "prototypes.baked" next to the pack output), ship it at the VFS root so the client skips the
+    # expensive YAML prototype parse (see PrototypeBaking.cs / ClientPrototypeManager).
+    baked_src = os.path.join(os.path.dirname(dest), "prototypes.baked")
+    if os.path.isfile(baked_src):
+        with zipfile.ZipFile(dest, "a") as zf:
+            if "prototypes.baked" not in zf.namelist():
+                zf.write(baked_src, "prototypes.baked")
+                count += 1
+                print(f"Included baked prototypes: {os.path.getsize(baked_src) / 1e6:.2f} MB")
+
     size = os.path.getsize(dest)
     print(f"Wrote {dest}: {count} entries, {size / 1e6:.1f} MB")
     return 0

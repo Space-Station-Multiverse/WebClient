@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- The baker is part of the WebClient tooling; reference the same engine closure the web app
+         uses (restored to bin/Client by publish.sh before this step). The csproj is under Tools/
+         only for building — it is NOT compiled into the WebClient wasm (excluded in the app csproj). -->
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="..\..\..\RobustToolbox\bin\Client\*.dll" />
+  </ItemGroup>
+</Project>

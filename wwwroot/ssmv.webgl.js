@@ -2395,6 +2395,14 @@
         setLoadIndeterminate("Starting game…");
         // Start the engine loop from JS. startLoop() guards against being called twice.
         startLoop();
+
+        // If prototype baking was requested, fetch the captured (pre-parsed) prototype documents and
+        // stash them so the build tooling can ship them as a baked pack / the cache can reuse them.
+        if (bakedCaptureRequested) {
+            getBakedCaptureB64().then(function (b64) {
+                if (b64) window.__ssmvBakedCaptureB64 = b64;
+            }).catch(function () {});
+        }
     }
 
     // Called after each OnFrame completes; the first completed frame means the game is presentable.
@@ -2402,6 +2410,33 @@
         if (bootDoneSeen && !bootBarHidden) {
             bootBarHidden = true;
             finishLoad();
+        }
+    }
+
+    // ---- Web prototype baking (produce the baked pack / cache) --------------
+    // Producing is done purely from JS: enable capture before the boot, and the boot-complete
+    // handoff below fetches the captured bytes (JSrarr;C# is reliable; Crarr;JS after the long boot is not).
+    let bakedCaptureRequested = false;
+    let bakedCaptureRequestedSent = false;
+
+    function enableBakedCapture() {
+        bakedCaptureRequested = true;
+        if (window.DotNet && !bakedCaptureRequestedSent) {
+            bakedCaptureRequestedSent = true;
+            DotNet.invokeMethodAsync("SSMV.WebClient", "EnableBakedCapture").catch(function () {});
+        }
+    }
+
+    async function getBakedCaptureB64() {
+        if (!window.DotNet) return null;
+        try {
+            const bytes = await DotNet.invokeMethodAsync("SSMV.WebClient", "GetBakedCapture");
+            if (!bytes || !bytes.length) return null;
+            let bin = "";
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            return btoa(bin);
+        } catch (e) {
+            return null;
         }
     }
 
@@ -2419,6 +2454,8 @@
         fetchBytes: fetchBytes,
         fetchBytesProgress: fetchBytesProgress,
         startBootDonePoller: startBootDonePoller,
+        enableBakedCapture: enableBakedCapture,
+        getBakedCaptureB64: getBakedCaptureB64,
         // Boot progress overlay control (see index.html + app.css).
         setLoadProgress: setLoadProgress,
         setLoadIndeterminate: setLoadIndeterminate,

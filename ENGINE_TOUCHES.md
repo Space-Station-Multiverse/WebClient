@@ -564,4 +564,39 @@ ever fixed at the source, this cap becomes a no-op.)
   Deterministically verified with a standalone harness: the pre-fix math aborts with the exact
   reported assertion for `elapsed < 0`; the post-fix math builds a valid box for any input.
 
+
+### World click registration — corrected diagnosis and regression checks (2026-12-13)
+- **Reproduced:** real Chrome clicks on opaque plastic left the stack on the floor. The click map
+  accepted the point, but the world-space sprite query omitted the stack and returned distant
+  entities. Direct queries of the same local tree, using independently transformed bounds, were
+  correct. Switching query collection types changed which points failed but did not fix all pixels.
+- **Engine fix (`Robust.Shared.Maths/Matrix3Helpers.cs`, `Box2Rotated.cs`):** construct the returned
+  `Box2` from the four SIMD lanes instead of returning `Unsafe.As<Vector128<float>, Box2>(ref aabb)`.
+  Explicit value copies avoid the browser runtime's bad handling of the reinterpreted SIMD
+  temporary when the bounding-box helpers run inside component-tree queries. Both TransformBox
+  overloads and CalcBoundingBox use the same safe return convention.
+- **Previous B2DynamicTree workaround removed:** replacing the 25 `Unsafe.Add` node accesses was
+  not sufficient and is not necessary with the bounds fix. Restored B2DynamicTree.cs exactly to
+  its tracked version, rebuilt/published, and repeated the full opaque-pixel and real-pickup tests.
+  The original tree also passes all nine desktop DynamicTree tests and the browser tree self-test.
+- **Web renderer fix (`Renderer/ClydeWebGL.cs`):** retain the owning `IViewportControl` on each
+  Clyde viewport. The previous per-frame capture was reset before the UI-composite fast path,
+  which renders the live world without drawing the cached UI controls. Those frames fell back to
+  EyeManager.MainViewport, which gameplay can reassign to the root container. Persisting the
+  viewport's owner keeps the render projection aligned with the actual input viewport on cached
+  frames and after resizing. The control reference is cleared when the viewport is disposed.
+- **Renderer A/B:** reproduce GameplayState.Startup's root-viewport assignment in Chrome. The
+  old projection misses 309 of the stack's 510 opaque pixels at 1365x769. The corrected projection
+  accepts all 510, and nine real pickups succeed under the same reassignment.
+- **Repeatable test:** `Tools/test_world_clicks.py` selects points from the source PNG and the
+  quad actually emitted by RenderSprite, without choosing only points accepted by the click map.
+  It scans every opaque pixel and uses CDP mouse events to pick up nine different areas, checking
+  that the active hand still holds the stack after a server-update interval, then drops it again.
+  The final fixes passed 25,500 opaque-pixel checks and 45 actual Chrome pickups across 1280x720,
+  1920x1080, 1365x769 with root reassignment, and fresh Chrome sessions (including the standalone
+  test runner). Desktop geometry tests: 41/41; browser transform checks: 2000 with no mismatches.
+- **Compilation note:** earlier notes attributed this to AOT without establishing that mode. The
+  installed SDK gates AOT on `RunAOTCompilation`, not the current project's `WasmEnableAOT`
+  property. The verification above exercises the actual published browser runtime.
+
 *Update this file whenever an engine edit lands.*

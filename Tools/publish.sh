@@ -4,19 +4,21 @@
 #   ./Tools/publish.sh
 #
 # This is the ONE command to run for a web-client build. It:
-#   1. Cleans bin/publish. It is 100% build output, and a fresh publish removes all
+#   1. Rebuilds Robust.Client and its engine DLL closure from current source. The WebClient
+#      consumes prebuilt engine DLLs, so skipping this can silently publish a stale WASM
+#      assembly after an engine-side fix (including hit-testing fixes).
+#   2. Cleans bin/publish. It is 100% build output, and a fresh publish removes all
 #      stale content-hashed _framework wasm/js (which a `dotnet publish -o` into the
 #      same dir otherwise accumulates forever and grows unbounded).
-#   2. Runs `dotnet publish -c Release -o bin/publish` (AOT; takes several minutes).
-#   3. Regenerates the content pack (wwwroot/content/contentpack.zip) — dotnet publish
+#   3. Runs `dotnet publish -c Release -o bin/publish` (WebAssembly).
+#   4. Regenerates the content pack (wwwroot/content/contentpack.zip) — dotnet publish
 #      does NOT produce it; Tools/make_content_pack.py does.
-#   4. Sanity-checks the output (boot manifest present).
+#   5. Sanity-checks the output (boot manifest present).
 #
 # Prerequisites (documented in README.md):
 #   - `dotnet workload install wasm-tools` (one-time, needs internet).
-#   - The engine client closure must exist at RobustToolbox/bin/Client (build
-#     Robust.Client once). If you edited engine source, rebuild Robust.Client FIRST
-#     — the web project references the engine's PREBUILT DLLs, not project refs.
+#   - The engine source and dependencies must be buildable; this script rebuilds
+#     Robust.Client because the web project references its PREBUILT DLLs, not project refs.
 #   - Content assemblies must be built at bin/Content.Client/ (the web project and
 #     the content pack both consume those DLLs).
 #
@@ -29,18 +31,14 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."   # -> WebClient/
 
-ENGINE_BIN="../RobustToolbox/bin/Client"
-if [ ! -d "$ENGINE_BIN" ]; then
-    echo "ERROR: engine client build not found at $ENGINE_BIN (repo-relative from WebClient/)." >&2
-    echo "Build it once first, e.g.: dotnet build Robust.Client/Robust.Client.csproj -c Release" >&2
-    exit 1
-fi
-
 if [ ! -f "../bin/Content.Client/Content.Client.dll" ]; then
     echo "ERROR: content assemblies missing at ../bin/Content.Client/." >&2
     echo "Build Content.Client first (the web project + content pack consume its DLLs)." >&2
     exit 1
 fi
+
+echo "[publish] rebuilding Robust.Client + engine DLL closure from current source..."
+dotnet build ../RobustToolbox/Robust.Client/Robust.Client.csproj -c Release
 
 echo "[publish] cleaning bin/publish (pure build output)..."
 rm -rf bin/publish
@@ -55,7 +53,7 @@ rm -rf bin/publish
 echo "[publish] regenerating pruned TerraFX stubs..."
 dotnet run --project Tools/PruneTerraFX/PruneTerraFX.csproj -c Release --no-launch-profile
 
-echo "[publish] dotnet publish -c Release (AOT; this can take several minutes)..."
+echo "[publish] dotnet publish -c Release (WebAssembly)..."
 dotnet publish -c Release -o bin/publish SSMV.WebClient.csproj
 
 echo "[publish] regenerating content pack..."

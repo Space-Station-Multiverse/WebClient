@@ -27,7 +27,7 @@ The webclient code is mostly AI generated and should be considered experimental 
 
 ## What is where
 
-- `SSMV.WebClient.csproj` — Blazor WebAssembly app (`net10.0-browser`), AOT + wasm threads; references
+- `SSMV.WebClient.csproj` — Blazor WebAssembly app (`net10.0-browser`) with wasm threads; references
   the engine's flat `RobustToolbox/bin/Client` output and **statically bundles** the content
   assemblies (see "How content code runs" below).
 - `Probe/` — `EngineBootProbe.cs` (the real engine boot driven reflectively), `EngineProbe.cs` (the
@@ -48,19 +48,20 @@ The webclient code is mostly AI generated and should be considered experimental 
 ## Building & running
 
 Prerequisites (one-time, machine): `dotnet workload install wasm-tools` (needs internet).
-The engine client closure must exist under `RobustToolbox/bin/Client` (build `Robust.Client`
-once), and the content assemblies under `bin/Content.Client/` (build `Content.Client`).
+The content assemblies must exist under `bin/Content.Client/` (build `Content.Client`).
+`Tools/publish.sh` rebuilds `Robust.Client` and its engine DLL closure before the WebClient
+publish, ensuring engine-source fixes are included in the browser bundle.
 
 ```bash
 # THE build command (clean + publish + content pack + sanity check):
 ./Tools/publish.sh
 ```
 
-`Tools/publish.sh` is the one command for a web build. It **cleans `bin/publish`
-(`rm -rf`, pure build output)**, so no stale content-hashed `_framework` assets accumulate
-across publishes, then runs `dotnet publish -c Release -o bin/publish`, regenerates the
-content pack (`wwwroot/content/contentpack.zip`, which `dotnet publish` does NOT produce —
-see `Tools/make_content_pack.py`), and verifies the boot manifest is present.
+`Tools/publish.sh` is the one command for a web build. It rebuilds `Robust.Client` from current
+engine source, **cleans `bin/publish` (`rm -rf`, pure build output)** so no stale content-hashed
+`_framework` assets accumulate across publishes, then runs `dotnet publish -c Release -o bin/publish`,
+regenerates the content pack (`wwwroot/content/contentpack.zip`, which `dotnet publish` does NOT
+produce — see `Tools/make_content_pack.py`), and verifies the boot manifest is present.
 
 > **What the web build deliberately does NOT ship** (desktop-only burdens trimmed so the download
 > stays lean): the content pack excludes soundfonts (`Audio/MidiCustom/*.sf2`, `.dls`, engine
@@ -70,8 +71,8 @@ see `Tools/make_content_pack.py`), and verifies the boot manifest is present.
 > the assembly is required for type resolution even though its native code never runs (the same
 > reason the pruned TerraFX stubs ship). It is only ~20 KB compressed. See `make_content_pack.py`.
 
-> If you only edited engine source, rebuild `Robust.Client` FIRST — the web project
-> references the engine's **prebuilt DLLs** (`RobustToolbox/bin/Client`), not project refs.
+> The publish script rebuilds `Robust.Client` before consuming its **prebuilt DLLs** from
+> `RobustToolbox/bin/Client` (the web project does not use project references).
 > A running `Tools/serve.py` serves files per-request from disk, so it transparently serves
 > the new build once publish finishes; for cleanliness stop/restart it, and always
 > hard-reload the browser tab (the server already sets `Cache-Control: no-cache`).
@@ -178,17 +179,38 @@ python3 WebClient/Tools/test_rendering.py --web-url https://127.0.0.1:8891 --mov
 This joins the game and makes four nine-tile southward trips from spawn with a return after each,
 sampling the completed canvas for white-floor flashes.
 
+### World-click and pickup regression checks
+
+With a running game server, a nearby unobstructed plastic-sheet stack, and an empty active hand:
+
+```bash
+python3 WebClient/Tools/test_world_clicks.py --web-url https://127.0.0.1:8891
+python3 WebClient/Tools/test_world_clicks.py --web-url https://127.0.0.1:8891 --width 1920 --height 1080
+```
+
+Requires Chrome, `websocket-client`, and Pillow. The test uses the source PNG's opaque pixels and
+the sprite quad actually emitted by the renderer as its independent oracle. It checks every opaque
+pixel, then performs nine real mouse-driven pickups across the back sheets, centre, left edge, and
+lower edge. Each pickup must remain in the active hand after a server-update interval. The stack is
+dropped after each pickup so the check can be repeated.
+
+To use an already running Chrome test session, add `--attach --debug-port <port>`. To exercise
+gameplay's root-viewport reassignment and the cached-UI world-render path, add `--root-viewport`.
+`--legacy-projection` is an A/B diagnostic that re-enables the old renderer projection; with
+`--root-viewport` it is expected to reproduce missed pixels. See `ENGINE_TOUCHES.md` for the
+corrected diagnosis and the results of testing the previous engine workaround.
+
 ## How content code runs in the browser (web-only build)
 
 - The web project **statically bundles** the content assemblies (`bin/Content.Client/Content.*.dll` as
   `<Reference>`s) so the WASM runtime resolves them natively, and registers them as
   `ModLoader.PreloadedModules` (an additive, default-off engine hook) so the mod loader reuses them
   as modules while content `BroadcastRunLevel` (PreInit/Init/PostInit) still runs.
-- The build uses **AOT** (`WasmEnableAOT=true`, `WasmStripILAfterAOT=false`, `PublishTrimmed=false`):
-  the mono-wasm interpreter cannot bind certain generic instance methods (e.g. Pidgin combinators →
-  `MissingMethodException`), while AOT binds them like the desktop JIT and gives the needed
-  performance. All of this is confined to the web project + the additive mod-loader knob; the desktop
-  pipeline is unchanged.
+- The build keeps IL (`WasmStripILAfterAOT=false`) and disables trimming (`PublishTrimmed=false`).
+  Although the current project sets `WasmEnableAOT=true`, the installed .NET SDK actually gates AOT
+  compilation on `RunAOTCompilation`; the published build verified here uses the Mono WASM runtime
+  without that AOT step. Browser-runtime regression tests must exercise the published app rather
+  than assume desktop JIT or AOT behavior.
 - Content-side workaround (SSMV content repo): `DocumentParsingManager`'s `Parser.SkipUntil` was
   replaced with the Pidgin-documented equivalent `SkipManyThen(...).ThenReturn(Unit.Value)` (keep in
   sync with upstream).

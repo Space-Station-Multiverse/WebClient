@@ -1843,6 +1843,48 @@
         return new Uint8Array(buf);
     }
 
+    // Progress-reporting variant of fetchBytes: streams the body and updates the boot progress
+    // bar (setLoadProgress) as bytes arrive. Returns the whole payload like fetchBytes. Used for
+    // the large content pack so the player sees real download progress instead of a black screen.
+    async function fetchBytesProgress(url, label) {
+        const r = await fetch(url);
+        if (!r.ok) {
+            throw new Error("fetch failed " + r.status + " " + url);
+        }
+        const total = Number(r.headers.get("Content-Length") || 0);
+        const body = r.body;
+        // No streaming support / unknown length: show the (indeterminate) scan while downloading.
+        if (!body || !total) {
+            setLoadIndeterminate(label);
+            const buf = await r.arrayBuffer();
+            return new Uint8Array(buf);
+        }
+        const reader = body.getReader();
+        const chunks = [];
+        let received = 0;
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            received += value.byteLength;
+            // Download occupies the 8..45% portion of the overall boot timeline (percentages).
+            const pct = 0.08 + 0.37 * (received / total);
+            setLoadProgress(pct * 100, label + " (" + fmtBytes(received) + " / " + fmtBytes(total) + ")");
+        }
+        const out = new Uint8Array(received);
+        let off = 0;
+        for (const c of chunks) {
+            out.set(c, off);
+            off += c.byteLength;
+        }
+        return out;
+    }
+
+    function fmtBytes(n) {
+        if (n < 1048576) return (n / 1024).toFixed(0) + " KB";
+        return (n / 1048576).toFixed(1) + " MB";
+    }
+
     // ---- glyph rasterizer -------------------------------------------------
     // Registered font faces (game fonts loaded as browser FontFace so canvas can render them).
     const fontFaces = {};
@@ -1989,6 +2031,8 @@
                         if (d > 16.5) profAcc.over++;
                         profLogIfDue();
                         busy = false;
+                        // A completed engine frame means the game is presenting: hide the load bar.
+                        maybeHideAfterFirstFrame();
                     });
             }
             requestAnimationFrame(step);
@@ -2252,6 +2296,105 @@
     }, 8);
 
 
+    // ---- boot progress overlay control ------------------------------------
+    // The #boot-progress DOM (see index.html) is styled in css/app.css. The indeterminate sweep is
+    // a compositor animation, so it keeps moving even while the wasm main thread is blocked in the
+    // synchronous engine boot — the player sees an active loading bar instead of a black screen.
+    function bootProgressEl() {
+        return document.getElementById("boot-progress");
+    }
+
+    // Determinate progress: set the fill width to pct (0..100) and a label; percentage is shown.
+    function setLoadProgress(pct, label) {
+        const el = bootProgressEl();
+        if (!el) return;
+        el.classList.remove("indeterminate", "error");
+        el.style.display = "block";
+        startBootDonePoller();
+        const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+        const fill = document.getElementById("boot-progress-fill");
+        const meta = document.getElementById("boot-progress-meta");
+        const lab = document.getElementById("boot-progress-label");
+        if (fill) fill.style.width = clamped + "%";
+        if (lab) lab.textContent = label || "";
+        if (meta) meta.textContent = Math.round(clamped) + "%";
+    }
+
+    // Indeterminate mode: hides the percentage and shows an animated scanner. Use for long phases
+    // whose progress we cannot measure (synchronous engine/content startup).
+    function setLoadIndeterminate(label) {
+        const el = bootProgressEl();
+        if (!el) return;
+        el.classList.remove("error");
+        el.classList.add("indeterminate");
+        el.style.display = "block";
+        startBootDonePoller();
+        const lab = document.getElementById("boot-progress-label");
+        if (lab) lab.textContent = label || "";
+    }
+
+    // Frozen on an error (e.g. boot threw): keep the bar visible in red so the failure is obvious.
+    function setLoadError(label) {
+        const el = bootProgressEl();
+        if (!el) return;
+        el.classList.add("error");
+        el.classList.remove("indeterminate");
+        el.style.display = "block";
+        const lab = document.getElementById("boot-progress-label");
+        if (lab) lab.textContent = label || "Load failed";
+    }
+
+    // Hide the overlay once the in-game render loop has taken over.
+    function finishLoad() {
+        const el = bootProgressEl();
+        if (!el) return;
+        el.style.display = "none";
+        el.classList.remove("indeterminate", "error");
+    }
+
+    // ---- boot-completion handoff ------------------------------------------
+    // After the long synchronous engine boot, C#rarr;JS interop completions are unreliable on this
+    // threaded wasm runtime, so the C# boot driver deliberately does NOT start the game loop or
+    // hide the bar. Instead the (always-free) JS side polls a trivial C# static until the boot is
+    // done, then starts the loop itself and only hides the bar once the game has actually presented
+    // its first frame. This removes every fragile C# continuation from the boot's critical path.
+    let bootDonePollTimer = null;
+    let bootDoneSeen = false;
+    let bootBarHidden = false;
+
+    function startBootDonePoller() {
+        if (bootDonePollTimer || bootDoneSeen) return;
+        bootDonePollTimer = setInterval(function () {
+            if (typeof window.DotNet === "undefined") return;
+            DotNet.invokeMethodAsync("SSMV.WebClient", "IsBootComplete")
+                .then(function (ok) {
+                    if (ok) {
+                        clearInterval(bootDonePollTimer);
+                        bootDonePollTimer = null;
+                        onBootComplete();
+                    }
+                })
+                .catch(function () { /* the assembly may not be loaded yet; keep polling */ });
+        }, 250);
+    }
+
+    function onBootComplete() {
+        bootDoneSeen = true;
+        bootBarHidden = false;
+        // Keep a visible (moving) indicator while the game's first frames are prepared.
+        setLoadIndeterminate("Starting game…");
+        // Start the engine loop from JS. startLoop() guards against being called twice.
+        startLoop();
+    }
+
+    // Called after each OnFrame completes; the first completed frame means the game is presentable.
+    function maybeHideAfterFirstFrame() {
+        if (bootDoneSeen && !bootBarHidden) {
+            bootBarHidden = true;
+            finishLoad();
+        }
+    }
+
     window.SSMVWebGL = {
         init: init,
         getScreenSize: function () { return [canvas ? canvas.width : 1280, canvas ? canvas.height : 720]; },
@@ -2264,6 +2407,13 @@
         stop: stop,
         resume: resume,
         fetchBytes: fetchBytes,
+        fetchBytesProgress: fetchBytesProgress,
+        startBootDonePoller: startBootDonePoller,
+        // Boot progress overlay control (see index.html + app.css).
+        setLoadProgress: setLoadProgress,
+        setLoadIndeterminate: setLoadIndeterminate,
+        setLoadError: setLoadError,
+        finishLoad: finishLoad,
         createTexture: createTexture,
         updateTexture: updateTexture,
         deleteTexture: deleteTexture,

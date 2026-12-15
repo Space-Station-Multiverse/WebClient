@@ -67,6 +67,88 @@ a, .btn-link {
         content: "An error has occurred."
     }
 
+/* ---- Boot progress overlay (load bar, mirrors the desktop client's loading screen) ---- */
+#boot-progress {
+    color: #cfe6ff;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+#boot-progress-label {
+    font-size: 13px;
+    letter-spacing: 0.03em;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+    margin-bottom: 8px;
+}
+
+.boot-progress-track {
+    position: relative;
+    height: 10px;
+    width: 100%;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.10);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14), 0 2px 8px rgba(0, 0, 0, 0.55);
+    overflow: hidden;
+}
+
+#boot-progress-fill {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 0%;
+    border-radius: 6px;
+    background: linear-gradient(90deg, #1b8fd0, #41b6ff);
+    box-shadow: 0 0 10px rgba(80, 180, 255, 0.55);
+    transition: width 0.25s ease-out;
+}
+
+/* Indeterminate scanner segment. Uses transform (compositor-driven) so it keeps animating even
+ * while the wasm main thread is busy with the synchronous engine boot. */
+#boot-progress-sweep {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 150px;
+    opacity: 0;
+    background: linear-gradient(90deg, rgba(160, 220, 255, 0), rgba(200, 235, 255, 0.95), rgba(160, 220, 255, 0));
+    will-change: transform;
+    animation: boot-sweep 1.5s linear infinite;
+    /* Keep the animation inert unless the indeterminate state is active. */
+    animation-play-state: paused;
+}
+
+#boot-progress.indeterminate #boot-progress-sweep {
+    opacity: 1;
+    animation-play-state: running;
+}
+
+#boot-progress.indeterminate #boot-progress-meta {
+    visibility: hidden;
+}
+
+#boot-progress.error #boot-progress-label {
+    color: #ffb0b0;
+}
+
+#boot-progress.error #boot-progress-fill {
+    background: linear-gradient(90deg, #a02020, #d04848);
+}
+
+@keyframes boot-sweep {
+    from { transform: translateX(-160px); }
+    to   { transform: translateX(560px); }
+}
+
+.boot-progress-meta {
+    margin-top: 7px;
+    font-size: 11px;
+    color: #9fb6d0;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+}
+
 .loading-progress {
     position: absolute;
     display: block;

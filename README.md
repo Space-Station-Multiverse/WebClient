@@ -23,6 +23,19 @@ As of the most recent verified sessions, the web client is **playable end-to-end
 it boots the full engine + content, connects to a real server, joins a live round as a real player,
 and renders the in-game world and HUD.
 
+**Loading experience:** instead of a black canvas while the game loads, a load bar (`#boot-progress`,
+bottom-center overlay) is shown through the whole boot — with **real byte-count progress while the
+content pack downloads** and **real per-section loading progress during the engine/content startup**
+(the same discrete loading sections the desktop loading bar reports, surfaced from the engine's
+`LoadingScreenManager` via `ClydeWebGL.Render`). It hides only once the game's first frame has
+actually presented. Because the .NET runtime here runs on its own wasm thread (JS main thread stays
+free), the C# boot driver deliberately does **not** start the game loop or hide the bar after the
+long synchronous boot — the JS side polls `IsBootComplete()` (`ssmv.webgl.js` `startBootDonePoller`)
+and starts the loop itself, which avoids the unreliable C#→JS completions after the long boot.
+Wiring: `Home.razor` boot driver + `Probe/EngineBootProbe` + `Renderer/ClydeWebGL.cs` →
+`SSMVWebGL.setLoadProgress / setLoadIndeterminate / setLoadError / finishLoad` in `ssmv.webgl.js`,
+UI in `index.html` + `css/app.css`. A failed load is surfaced in red on the same bar.
+
 The webclient code is mostly AI generated and should be considered experimental at this time.
 
 ## What is where

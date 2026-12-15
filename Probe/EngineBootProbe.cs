@@ -1,5 +1,6 @@
 using System.Net;
 using System.Reflection;
+using Microsoft.JSInterop;
 using Robust.Client;
 using Robust.Client.Graphics;
 using Robust.Client.Graphics.Clyde;
@@ -22,6 +23,66 @@ public static class EngineBootProbe
     /// <summary>Set true once a boot attempt has completed (success or failure) so the render
     /// loop knows the engine UI is initialized and safe to render (no premature root creation).</summary>
     public static volatile bool BootComplete;
+
+    /// <summary>Set while the synchronous engine boot (StartupContinue) is running. While true,
+    /// <see cref="ClydeWebGL.Render"/> — which the engine's LoadingScreenManager invokes once per
+    /// loading section — surfaces the current section to the browser as real load progress,
+    /// mirroring the desktop client's loading bar.</summary>
+    public static volatile bool LoadingInProgress;
+
+    /// <summary>JS (see ssmv.webgl.js boot poller) asks whether the boot finished so the web side
+    /// can start the game loop itself — this avoids any C#→JS completion after the long
+    /// synchronous boot, which is unreliable on this threaded wasm runtime.</summary>
+    [JSInvokable("IsBootComplete")]
+    public static bool IsBootComplete() => BootComplete;
+
+    /// <summary>Reflective access to the engine's internal LoadingScreenManager so the web loader
+    /// can report the same per-section progress the desktop loading bar shows. All lazy + guarded:
+    /// if anything is missing the loader simply falls back to an indeterminate animation.</summary>
+    private static readonly Type? LoadingScreenManagerType =
+        typeof(IGameController).Assembly.GetType("Robust.Client.Graphics.LoadingScreenManager");
+    private static object? s_loadingScreenManager;
+    private static FieldInfo? s_loadingSection;
+    private static FieldInfo? s_loadingSectionName;
+    private static FieldInfo? s_loadingSectionsTotal;
+
+    public static bool TryGetLoadingProgress(out int current, out int total, out string? name)
+    {
+        current = 0;
+        total = 0;
+        name = null;
+        try
+        {
+            if (LoadingScreenManagerType == null)
+                return false;
+
+            if (s_loadingScreenManager == null)
+            {
+                var inst = IoCManager.ResolveType(LoadingScreenManagerType);
+                if (inst == null)
+                    return false;
+
+                s_loadingScreenManager = inst;
+                s_loadingSection = LoadingScreenManagerType.GetField("_currentSection",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                s_loadingSectionName = LoadingScreenManagerType.GetField("_currentSectionName",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                s_loadingSectionsTotal = LoadingScreenManagerType.GetField("_numberOfLoadingSections",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+            }
+
+            if (s_loadingSection?.GetValue(s_loadingScreenManager) is int cur)
+                current = cur;
+            if (s_loadingSectionsTotal?.GetValue(s_loadingScreenManager) is int tot && tot > 0)
+                total = tot;
+            name = s_loadingSectionName?.GetValue(s_loadingScreenManager) as string;
+            return s_loadingScreenManager != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public static IReadOnlyList<(string Stage, string Result)> RunBoot(GameControllerOptions? options = null,
         bool skipPreload = false)

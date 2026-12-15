@@ -29,6 +29,22 @@
         <div class="loading-progress-text"></div>
     </div>
 
+    <!--
+      Boot progress overlay. Shown from the moment the engine boot starts (WebGL init, content
+      pack download, engine/content startup) until the in-game render loop takes over, so the
+      player never stares at a black canvas while the game loads. Mirrors the desktop client's
+      loading bar. Controlled exclusively through SSMVWebGL.setLoadProgress /
+      setLoadIndeterminate / finishLoad in ssmv.webgl.js.
+    -->
+    <div id="boot-progress" style="display: none; position: fixed; left: 50%; bottom: 16vh; transform: translateX(-50%); z-index: 40; width: min(86vw, 520px); pointer-events: none; text-align: center;">
+        <div id="boot-progress-label" class="boot-progress-label">Loading…</div>
+        <div id="boot-progress-track" class="boot-progress-track">
+            <div id="boot-progress-fill"></div>
+            <div id="boot-progress-sweep"></div>
+        </div>
+        <div id="boot-progress-meta" class="boot-progress-meta"></div>
+    </div>
+
     <div id="blazor-error-ui">
         An unhandled error has occurred.
         <a href="." class="reload">Reload</a>

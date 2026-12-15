@@ -633,6 +633,24 @@ namespace Robust.Client.Graphics.Clyde
             if (!SSMV.WebClient.Renderer.WebGlBridge.IsReady)
                 return;
 
+            // While the synchronous engine boot is running, the engine's LoadingScreenManager
+            // calls Render() once per loading section. Surface that as real load progress to the
+            // browser (the desktop shows the same per-section bar). Fire-and-forget via the bridge
+            // helper: the JS push runs on the free JS thread without blocking the boot. Frame
+            // flushes don't happen until the game loop starts, so there is nothing to draw yet.
+            if (!SSMV.WebClient.Probe.EngineBootProbe.BootComplete
+                && SSMV.WebClient.Probe.EngineBootProbe.LoadingInProgress)
+            {
+                if (SSMV.WebClient.Probe.EngineBootProbe.TryGetLoadingProgress(
+                        out var cur, out var total, out var name))
+                {
+                    var pct = total > 0 ? 0.50 + 0.46 * (cur / (double)total) : 0.50;
+                    var label = string.IsNullOrEmpty(name) ? "Starting game engine…" : $"Loading: {name}";
+                    SSMV.WebClient.Renderer.WebGlBridge.InvokeJsVoid("SSMVWebGL.setLoadProgress", pct * 100, label);
+                    return;
+                }
+            }
+
             SSMV.WebClient.Renderer.WebGlBridge.BeginFrame();
 
             // Clear to a dark navy background.

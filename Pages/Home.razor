@@ -138,6 +138,7 @@
             // The web-only main menu (Content.Client.WebMainScreen) connects through these hooks:
             // giving it the page-derived game-server target and a way to install the browser
             // WebSocket relay transport when the player clicks Connect. Desktop never reads them.
+            Content.Client.MainMenu.WebMenuHooks.IsWebClient = true;
             Content.Client.MainMenu.WebMenuHooks.ResolveTarget = () =>
             {
                 var (wsUrl, host, port) = ResolveWsTarget();

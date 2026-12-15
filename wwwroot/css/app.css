@@ -67,6 +67,54 @@ a, .btn-link {
         content: "An error has occurred."
     }
 
+/* ---- Boot loading scene: drifting space-map backdrop + centered logo + load bar ---- */
+#boot-scene {
+    color: #cfe6ff;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+/* Tileable space-map background; slowly drifts diagonally down-left. The backdrop is purely a
+ * texture under the loading scene — it runs on the always-free JS/rendering thread while the
+ * boot progresses on the dedicated wasm thread, so the animation never stalls the load. */
+#boot-backdrop {
+    position: absolute;
+    inset: 0;
+    /* Absolute site-root path: this stylesheet lives under /css/, so a bare relative url() would
+       resolve to /css/kettle_parallax_bg.webp (404). The asset is at the web root. */
+    background-image: url('/kettle_parallax_bg.webp');
+    background-repeat: repeat;
+    background-size: 512px 512px;
+    animation: boot-bg-drift 240s linear infinite;
+}
+
+@keyframes boot-bg-drift {
+    from { background-position: 0px 0px; }
+    to   { background-position: 512px -512px; }
+}
+
+/* Subtle vignette over the backdrop so the logo and load bar stay readable on any screen. */
+#boot-vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse at center, rgba(0, 0, 0, 0.0) 48%, rgba(0, 0, 0, 0.55) 100%);
+}
+
+#boot-logo {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    filter: drop-shadow(0 2px 14px rgba(0, 0, 0, 0.85));
+}
+
+#boot-logo img {
+    width: min(46vh, 360px);
+    height: auto;
+    display: block;
+}
+
 /* ---- Boot progress overlay (load bar, mirrors the desktop client's loading screen) ---- */
 #boot-progress {
     color: #cfe6ff;

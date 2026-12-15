@@ -2304,12 +2304,22 @@
         return document.getElementById("boot-progress");
     }
 
+    // The whole loading scene (backdrop + logo + bar) lives in #boot-scene; show/hide it as one.
+    function bootSceneEl() {
+        return document.getElementById("boot-scene");
+    }
+
+    function showBootScene() {
+        const el = bootSceneEl();
+        if (el) el.style.display = "block";
+    }
+
     // Determinate progress: set the fill width to pct (0..100) and a label; percentage is shown.
     function setLoadProgress(pct, label) {
         const el = bootProgressEl();
         if (!el) return;
+        showBootScene();
         el.classList.remove("indeterminate", "error");
-        el.style.display = "block";
         startBootDonePoller();
         const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
         const fill = document.getElementById("boot-progress-fill");
@@ -2321,13 +2331,13 @@
     }
 
     // Indeterminate mode: hides the percentage and shows an animated scanner. Use for long phases
-    // whose progress we cannot measure (synchronous engine/content startup).
+    // whose progress we cannot measure (the per-section pushes are unavailable / boot fallback).
     function setLoadIndeterminate(label) {
         const el = bootProgressEl();
         if (!el) return;
+        showBootScene();
         el.classList.remove("error");
         el.classList.add("indeterminate");
-        el.style.display = "block";
         startBootDonePoller();
         const lab = document.getElementById("boot-progress-label");
         if (lab) lab.textContent = label || "";
@@ -2337,19 +2347,19 @@
     function setLoadError(label) {
         const el = bootProgressEl();
         if (!el) return;
+        showBootScene();
         el.classList.add("error");
         el.classList.remove("indeterminate");
-        el.style.display = "block";
         const lab = document.getElementById("boot-progress-label");
         if (lab) lab.textContent = label || "Load failed";
     }
 
-    // Hide the overlay once the in-game render loop has taken over.
+    // Hide the whole loading scene (backdrop + logo + bar) once the game has taken over.
     function finishLoad() {
+        const scene = bootSceneEl();
+        if (scene) scene.style.display = "none";
         const el = bootProgressEl();
-        if (!el) return;
-        el.style.display = "none";
-        el.classList.remove("indeterminate", "error");
+        if (el) el.classList.remove("indeterminate", "error");
     }
 
     // ---- boot-completion handoff ------------------------------------------

@@ -81,6 +81,18 @@
         async Task SetStatus(string text)
             => await JS.InvokeVoidAsync("SSMVWebGL.setRenderStatus", text);
 
+        // Boot progress bar (see index.html #boot-progress + ssmv.webgl.js). Pre-boot phases are
+        // driven from C# (these helpers); the long synchronous engine boot itself surfaces real
+        // per-section progress via ClydeWebGL.Render (see Probe.EngineBootProbe), and the JS side
+        // starts the game loop + hides the bar once the boot completes (see ssmv.webgl.js
+        // startBootDonePoller). This keeps the player from ever staring at a black canvas.
+        async Task Progress(double pct, string label)
+            => await JS.InvokeVoidAsync("SSMVWebGL.setLoadProgress", pct, label);
+        async Task ProgressUnknown(string label)
+            => await JS.InvokeVoidAsync("SSMVWebGL.setLoadIndeterminate", label);
+        async Task ProgressHide()
+            => await JS.InvokeVoidAsync("SSMVWebGL.finishLoad");
+
         try
         {
             // Content boot is an opt-in experiment (?contentboot=1): it mounts a real content pack and
@@ -121,6 +133,7 @@
             // it cycles in ~2 minutes instead of 5+.
             if (netTest)
             {
+                await Progress(4, "Starting network test…");
                 foreach (var item in EngineBootProbe.RunMinimal())
                 {
                     _bootResults.Add(item);
@@ -192,6 +205,8 @@
                 // Run the frame loop so pending outbound datagrams are drained to the browser WS.
                 await JS.InvokeVoidAsync("SSMVWebGL.startLoop");
                 await SetStatus("nettest running: loop + connect");
+                await Progress(100, "Network test running");
+                await ProgressHide();
                 _ = Task.Run(async () =>
                 {
                     await Task.Delay(20000);
@@ -202,6 +217,7 @@
 
             if (renderTest)
             {
+                await Progress(4, "Starting render test…");
                 await SetStatus("initializing WebGL2 canvas...");
                 var rok = await WebGlBridge.EnsureInitAsync();
                 await SetStatus(rok ? "WebGL2 canvas initialized" : "FAILED to init WebGL2");
@@ -222,6 +238,8 @@
                 }
 
                 await JS.InvokeVoidAsync("SSMVWebGL.startLoop");
+                await Progress(100, "Render test running");
+                await ProgressHide();
 
                 // Live transport proof: connect the browser to the dev server's game WebSocket
                 // channel and log whatever comes back (a real NetManager-serialized NetMessage).
@@ -249,7 +267,9 @@
                 //    any real browser) needs the wasm main thread free to create the GL context; if
                 //    we wait until after preload the main thread is saturated and context creation
                 //    stalls for minutes. Textures created during boot queue in JS until gl exists.
+                await Progress(3, "Preparing…");
                 await SetStatus("initializing WebGL2 canvas...");
+                await Progress(5, "Initializing graphics…");
                 var cok = await WebGlBridge.EnsureInitAsync();
                 await SetStatus(cok ? "WebGL2 canvas initialized" : "FAILED to init WebGL2");
 
@@ -260,10 +280,13 @@
 
                 // 1. Fetch the content pack and place it on the browser virtual filesystem so
                 //    the engine can mount it as a content pack (MountOptions.ZipMounts).
+                //    fetchBytesProgress streams the (huge) pack and drives the progress bar from
+                //    the actual byte count, so the player sees real download progress.
                 await SetStatus("fetching content pack...");
 
-                var packBytes = await JS.InvokeAsync<byte[]>("SSMVWebGL.fetchBytes", "/content/contentpack.zip");
+                var packBytes = await JS.InvokeAsync<byte[]>("SSMVWebGL.fetchBytesProgress", "/content/contentpack.zip", "Downloading game data…");
                 System.IO.File.WriteAllBytes("/content.zip", packBytes);
+                await Progress(46, "Installing game data…");
                 await SetStatus($"content pack loaded ({packBytes.Length / 1024} KB) -> /content.zip");
 
                 // 2. Boot the engine as "content start" with the content pack mounted.
@@ -275,28 +298,40 @@
                     LoadConfigAndUserData = false,
                     MountOptions = new Robust.Shared.MountOptions(new List<string> { "/content.zip" }, new())
                 };
+                // 3. The synchronous engine boot surfaces REAL per-section load progress: the engine's
+                //    LoadingScreenManager calls ClydeWebGL.Render() once per loading section, and that
+                //    hook reports the current section to the browser (like the desktop's loading bar).
+                //    Set the indeterminate sweep first as a fallback (reliable pre-boot interop); the
+                //    per-section pushes override it. No Task.Delay needed — the boot thread is separate
+                //    from the free JS thread, so the page keeps painting and compositing throughout.
+                EngineBootProbe.LoadingInProgress = true;
+                await ProgressUnknown("Starting game engine…");
                 foreach (var item in EngineBootProbe.RunBoot(options, skipPreload))
                 {
                     _bootResults.Add(item);
                 }
+                EngineBootProbe.LoadingInProgress = false;
             }
             else if (!noBoot)
             {
+                await Progress(3, "Preparing…");
+                await ProgressUnknown("Starting game engine…");
+                EngineBootProbe.LoadingInProgress = true;
                 foreach (var item in EngineBootProbe.RunBoot(skipPreload: skipPreload))
                 {
                     _bootResults.Add(item);
                 }
+                EngineBootProbe.LoadingInProgress = false;
             }
             EngineBootProbe.EnsureSafeParallelism();
             _showDiagnostics = _showDiagnostics || HasErrors();
             StateHasChanged();
 
-            var ok = WebGlBridge.JsRuntime != null;
-            if (ok)
-            {
-                await JS.InvokeVoidAsync("SSMVWebGL.startLoop");
-                await SetStatus("running: requestAnimationFrame driving IClyde.Render");
-            }
+            // NOTE: nothing C#-side happens after this point for the content boot path. C#→JS
+            // interop completions are unreliable after the long synchronous boot on this threaded
+            // wasm runtime, so the (always-free) JS side polls IsBootComplete(), starts the engine
+            // loop itself (ssmv.webgl.js onBootComplete -> startLoop) and hides the load bar only
+            // once the game's first frame has actually presented.
 
             // Runtime A/B switches (apply to boot, autoconnect AND worldtest — see PERF.md):
             //   ?nobatch=1     : disable world-quad batching (per-quad "tq" emit)
@@ -345,16 +380,18 @@
             {
                 try
                 {
-                    await SetStatus("installing world test scene (grid + tiles + sprite)...");
+                    // Non-awaited: C#→JS completions after the long boot are unreliable, and the
+                    // scene install must run synchronously regardless. InstallWorldTestScene is pure C#.
+                    _ = SetStatus("installing world test scene (grid + tiles + sprite)...");
                     var count = GetQueryParam("worldtest") is { } wc && int.TryParse(wc, out var wcn) ? wcn : 2;
                     InstallWorldTestScene(count);
-                    await SetStatus("running: world render test (tiles + sprite)");
+                    _ = SetStatus("running: world render test (tiles + sprite)");
                     System.Console.WriteLine($"[worldtest] installed synthetic world scene (entities={count})");
                 }
                 catch (Exception e)
                 {
                     System.Console.WriteLine($"[worldtest] FAILED {e}");
-                    await SetStatus($"worldtest error {e.GetType().Name}: {e.Message}");
+                    _ = SetStatus($"worldtest error {e.GetType().Name}: {e.Message}");
                 }
                 return;
             }
@@ -369,13 +406,15 @@
                 var (wsUrl, host, port) = ResolveWsTarget();
 
                 var installed = EngineBootProbe.InstallWebTransport(wsUrl, host, port);
-                await SetStatus(installed ? $"connected transport ({wsUrl})" : "FAILED to install transport");
+                _ = SetStatus(installed ? $"connected transport ({wsUrl})" : "FAILED to install transport");
 
                 // Give the client/net init ample time after boot, then ONE clean connect attempt (the
                 // aggressive retry loop churned the relay and caused lidgren "Connection timed out").
                 // NOTE: the startup RSI/texture preload is already skipped because autoconnect=1 set
                 // skipPreload before boot (Probe.EngineBootProbe.RunBoot); sprites load on demand.
-                await Task.Delay(15000);
+                // Blocking sleep (NOT await Task.Delay): a C# timer continuation after the long boot
+                // may never resume on this runtime, and the JS thread is separate anyway.
+                System.Threading.Thread.Sleep(15000);
                 System.Console.WriteLine("[ws] single connect attempt");
                 try
                 {
@@ -385,7 +424,7 @@
 
                     var bc = IoCManager.Resolve<Robust.Client.IBaseClient>();
                     bc.ConnectToServer(host, (ushort)port);
-                    await SetStatus($"connecting to {host}:{port} over WebSocket...");
+                    _ = SetStatus($"connecting to {host}:{port} over WebSocket...");
                     // Network pumping is done on the MAIN thread each rAF frame (FrameDriver), so the
                     // handshake advances without racing the game loop's own ProcessPackets.
                 }
@@ -400,7 +439,18 @@
             _bootResults.Add(("boot", $"ERROR {e.GetType().Name}: {e.Message}"));
             _showDiagnostics = true;
             StateHasChanged();
-            await SetStatus($"ERROR {e.GetType().Name}: {e.Message}");
+            // Fire-and-forget: after a (possibly partial) boot, C#→JS completions are unreliable.
+            _ = SetStatus($"ERROR {e.GetType().Name}: {e.Message}");
+            try
+            {
+                // Surface the failure in the load bar too, so a stuck/failed load is never shown
+                // as a black canvas or silently frozen bar.
+                _ = JS.InvokeVoidAsync("SSMVWebGL.setLoadError", $"Load failed: {e.GetType().Name}");
+            }
+            catch
+            {
+                // ignore: interop itself may be broken at this point
+            }
         }
     }
 

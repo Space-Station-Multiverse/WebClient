@@ -30,19 +30,25 @@
     </div>
 
     <!--
-      Boot progress overlay. Shown from the moment the engine boot starts (WebGL init, content
-      pack download, engine/content startup) until the in-game render loop takes over, so the
-      player never stares at a black canvas while the game loads. Mirrors the desktop client's
-      loading bar. Controlled exclusively through SSMVWebGL.setLoadProgress /
-      setLoadIndeterminate / finishLoad in ssmv.webgl.js.
+      Boot loading scene. Shown from the moment the engine boot starts (WebGL init, content pack
+      download, engine/content startup) until the in-game render loop takes over, so the player
+      never stares at a black canvas while the game loads. The scene is a slowly drifting,
+      tileable nebula backdrop (kettle_parallax_bg.webp) with the game logo centered and the
+      desktop-style per-section loading bar below. Controlled through SSMVWebGL.setLoadProgress /
+      setLoadIndeterminate / setLoadError / finishLoad in ssmv.webgl.js.
     -->
-    <div id="boot-progress" style="display: none; position: fixed; left: 50%; bottom: 16vh; transform: translateX(-50%); z-index: 40; width: min(86vw, 520px); pointer-events: none; text-align: center;">
-        <div id="boot-progress-label" class="boot-progress-label">Loading…</div>
-        <div id="boot-progress-track" class="boot-progress-track">
-            <div id="boot-progress-fill"></div>
-            <div id="boot-progress-sweep"></div>
+    <div id="boot-scene" style="display: none; position: fixed; inset: 0; z-index: 19; pointer-events: none; overflow: hidden;">
+        <div id="boot-backdrop"></div>
+        <div id="boot-vignette"></div>
+        <div id="boot-logo"><img src="Logo.png" alt="" draggable="false" /></div>
+        <div id="boot-progress" style="display: block; position: absolute; left: 50%; bottom: 16vh; transform: translateX(-50%); width: min(86vw, 520px); text-align: center;">
+            <div id="boot-progress-label" class="boot-progress-label">Loading…</div>
+            <div id="boot-progress-track" class="boot-progress-track">
+                <div id="boot-progress-fill"></div>
+                <div id="boot-progress-sweep"></div>
+            </div>
+            <div id="boot-progress-meta" class="boot-progress-meta"></div>
         </div>
-        <div id="boot-progress-meta" class="boot-progress-meta"></div>
     </div>
 
     <div id="blazor-error-ui">

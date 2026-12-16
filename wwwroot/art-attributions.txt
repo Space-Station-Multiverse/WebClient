@@ -2,3 +2,10 @@
   license: "CC0-1.0"
   copyright: "adapted from Screaming Brain Studios"
   source: "https://opengameart.org/content/seamless-space-backgrounds"
+  
+-  files: ["Logo.png", "favicon.png"]
+  license: "Change it to your own downstream's logo :)"
+  copyright: "By Skye"
+  source: "https://spacestationmultiverse.com"
+  
+  

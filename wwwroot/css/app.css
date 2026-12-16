@@ -110,7 +110,7 @@ a, .btn-link {
 }
 
 #boot-logo img {
-    width: min(46vh, 360px);
+	width: 80vw;
     height: auto;
     display: block;
 }
